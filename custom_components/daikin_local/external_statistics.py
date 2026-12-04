@@ -314,7 +314,12 @@ async def async_swap_energy_dashboard(
     manager = await async_get_manager(hass)
     prefs = manager.data
     if not prefs:
-        return {"configured": False, "swapped": [], "skipped": [], "missing": []}
+        return {
+            "configured": False,
+            "swapped": [],
+            "skipped": [],
+            "not_in_dashboard": [],
+        }
     items = list(prefs.get("device_consumption") or [])
     new_items, swapped, skipped = swap_device_consumption_stats(items, mapping)
     if names:
@@ -324,7 +329,7 @@ async def async_swap_energy_dashboard(
             if old and not item.get("name") and names.get(old):
                 item["name"] = names[old]
     in_dashboard = {item.get("stat_consumption") for item in items}
-    missing = sorted(
+    not_in_dashboard = sorted(
         old
         for old, new in mapping.items()
         if old not in in_dashboard and new not in in_dashboard
@@ -336,7 +341,7 @@ async def async_swap_energy_dashboard(
         "dry_run": dry_run,
         "swapped": [{"from": old, "to": new} for old, new in swapped],
         "skipped": skipped,
-        "missing": missing,
+        "not_in_dashboard": not_in_dashboard,
     }
 
 
@@ -549,5 +554,10 @@ async def async_switch_energy_dashboard_dry(hass: HomeAssistant) -> dict[str, An
     """Dry run of the switch (no issue update)."""
     mapping = await async_sensor_statistic_mapping(hass)
     if not mapping:
-        return {"configured": True, "swapped": [], "skipped": [], "missing": []}
+        return {
+            "configured": True,
+            "swapped": [],
+            "skipped": [],
+            "not_in_dashboard": [],
+        }
     return await async_swap_energy_dashboard(hass, mapping, dry_run=True)

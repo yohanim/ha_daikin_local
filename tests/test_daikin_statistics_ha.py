@@ -187,9 +187,13 @@ async def test_swap_energy_dashboard(hass) -> None:
     mapping = {SENSOR: SERIES}
 
     dry = await async_swap_energy_dashboard(
-        hass, mapping, names={SENSOR: "Salon"}, dry_run=True
+        hass,
+        {**mapping, "sensor.salon_cool_energy": "daikin_local:a0b1c2d3e4f5_cool"},
+        names={SENSOR: "Salon"},
+        dry_run=True,
     )
     assert dry["swapped"] == [{"from": SENSOR, "to": SERIES}]
+    assert dry["not_in_dashboard"] == ["sensor.salon_cool_energy"]
     assert manager.data["device_consumption"][0] == {"stat_consumption": SENSOR}
 
     done = await async_swap_energy_dashboard(hass, mapping, names={SENSOR: "Salon"})
