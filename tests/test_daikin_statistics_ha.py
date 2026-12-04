@@ -1,6 +1,6 @@
 """Daikin hourly statistics against the real recorder and Energy manager.
 
-Runs on both CI harnesses (Home Assistant 2026.10 floor and latest).
+Runs on both CI harnesses (Home Assistant 2026.11 floor and latest).
 """
 
 from __future__ import annotations
@@ -204,21 +204,14 @@ async def test_swap_energy_dashboard(hass) -> None:
     assert manager.data["device_consumption"][0]["stat_consumption"] == SENSOR
 
 
-@pytest.mark.asyncio
-async def test_switch_repair_offered_then_fixed(recorder_mock, hass) -> None:
+def _register_salon(hass):
+    """A loaded Daikin entry whose energy sensor is ``SENSOR``."""
     from types import SimpleNamespace
 
-    from homeassistant.components.energy.data import async_get_manager
     from homeassistant.helpers import entity_registry as er
-    from homeassistant.helpers import issue_registry as ir
     from pytest_homeassistant.common import MockConfigEntry
 
     from custom_components.daikin_local.const import ATTR_ENERGY_TODAY, DOMAIN
-    from custom_components.daikin_local.external_statistics import (
-        ISSUE_SWITCH_ENERGY_DASHBOARD,
-        async_update_switch_issue,
-    )
-    from custom_components.daikin_local.repairs import async_create_fix_flow
 
     mac = "a0b1c2d3e4f5"
     entry = MockConfigEntry(domain=DOMAIN, data={"host": "192.0.2.10"}, title="Salon")
@@ -232,6 +225,62 @@ async def test_switch_repair_offered_then_fixed(recorder_mock, hass) -> None:
         config_entry=entry,
     )
 
+
+@pytest.mark.asyncio
+async def test_switch_repair_offered_as_soon_as_series_is_written(
+    recorder_mock, hass
+) -> None:
+    """No wait for the recorder commit, nor for the hourly re-check."""
+    from homeassistant.components.energy.data import async_get_manager
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.daikin_local.const import DOMAIN
+    from custom_components.daikin_local.external_statistics import (
+        ISSUE_SWITCH_ENERGY_DASHBOARD,
+        async_update_switch_issue,
+    )
+
+    _register_salon(hass)
+    manager = await async_get_manager(hass)
+    await manager.async_update(
+        {"energy_sources": [], "device_consumption": [{"stat_consumption": SENSOR}]}
+    )
+    issues = ir.async_get(hass)
+
+    await async_update_switch_issue(hass)  # no series yet
+    assert issues.async_get_issue(DOMAIN, ISSUE_SWITCH_ENERGY_DASHBOARD) is None
+
+    today = dt_util.start_of_local_day() - timedelta(days=1)
+    await DaikinStatisticsWriter(hass).async_write(
+        [
+            DaikinSeries(
+                statistic_id=SERIES,
+                name="Salon Daikin energy",
+                days=[DaikinDay(today, [0.1] * 24)],
+            )
+        ],
+        now_utc=dt_util.as_utc(today + timedelta(hours=3)),
+    )
+    await async_update_switch_issue(hass)
+    issue = issues.async_get_issue(DOMAIN, ISSUE_SWITCH_ENERGY_DASHBOARD)
+    assert issue is not None
+    assert issue.translation_placeholders == {"count": "1"}
+    await async_wait_recording_done(hass)
+
+
+@pytest.mark.asyncio
+async def test_switch_repair_offered_then_fixed(recorder_mock, hass) -> None:
+    from homeassistant.components.energy.data import async_get_manager
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.daikin_local.const import DOMAIN
+    from custom_components.daikin_local.external_statistics import (
+        ISSUE_SWITCH_ENERGY_DASHBOARD,
+        async_update_switch_issue,
+    )
+    from custom_components.daikin_local.repairs import async_create_fix_flow
+
+    _register_salon(hass)
     today = dt_util.start_of_local_day() - timedelta(days=1)
     await DaikinStatisticsWriter(hass).async_write(
         [

@@ -63,6 +63,9 @@ DOCS_URL = "https://github.com/yohanim/ha_daikin_local#energy-dashboard-daikin-h
 # How often the "switch the Energy dashboard" repair is re-evaluated.
 _SWITCH_ISSUE_CHECK_SEC = 3600
 _SWITCH_ISSUE_CHECKED_KEY = f"{DOMAIN}_switch_issue_checked"
+# Series sent to the recorder since Home Assistant started: they count as
+# existing before the recorder has committed them.
+_QUEUED_IDS_KEY = f"{DOMAIN}_queued_statistic_ids"
 
 # Series kind -> (sensor key whose history seeds it, display label).
 SERIES_SOURCES: dict[str, tuple[str, str]] = {
@@ -154,6 +157,9 @@ class DaikinStatisticsWriter:
                         )
                         for row in todo
                     ],
+                )
+                self._hass.data.setdefault(_QUEUED_IDS_KEY, set()).add(
+                    item.statistic_id
                 )
                 for row in todo:
                     written[row.start] = (row.sum, row.state)
@@ -269,9 +275,15 @@ class DaikinStatisticsWriter:
 async def async_existing_statistic_ids(
     hass: HomeAssistant, statistic_ids: set[str]
 ) -> set[str]:
-    """Statistic ids among ``statistic_ids`` that exist in the recorder."""
+    """Statistic ids among ``statistic_ids`` that exist in the recorder.
+
+    Series already sent to the recorder count too, committed or not.
+    """
     if not statistic_ids or not recorder_ready(hass):
         return set()
+    queued = statistic_ids & hass.data.get(_QUEUED_IDS_KEY, set())
+    if queued == statistic_ids:
+        return queued
     from homeassistant.components.recorder.statistics import (
         get_metadata,
     )
@@ -279,7 +291,7 @@ async def async_existing_statistic_ids(
     found = await recorder.get_instance(hass).async_add_executor_job(
         lambda: get_metadata(hass, statistic_ids=statistic_ids)
     )
-    return set(found)
+    return queued | set(found)
 
 
 async def async_swap_energy_dashboard(
@@ -494,13 +506,20 @@ async def async_update_switch_issue(
     """Offer (or withdraw) the "switch the Energy dashboard" repair.
 
     Shown while the Energy dashboard still uses Daikin sensors whose Daikin
-    hourly series exist; fixing it runs the switch. Checked at most hourly.
+    hourly series exist; fixing it runs the switch. Checked at most hourly,
+    and right away when a new series has been created.
     """
     now = time.monotonic()
+    queued = len(hass.data.get(_QUEUED_IDS_KEY, ()))
     last = hass.data.get(_SWITCH_ISSUE_CHECKED_KEY)
-    if not force and last is not None and now - last < _SWITCH_ISSUE_CHECK_SEC:
+    if (
+        not force
+        and last is not None
+        and last[1] == queued
+        and now - last[0] < _SWITCH_ISSUE_CHECK_SEC
+    ):
         return
-    hass.data[_SWITCH_ISSUE_CHECKED_KEY] = now
+    hass.data[_SWITCH_ISSUE_CHECKED_KEY] = (now, queued)
     pending = await async_switch_energy_dashboard_pending(hass)
     if pending:
         ir.async_create_issue(
