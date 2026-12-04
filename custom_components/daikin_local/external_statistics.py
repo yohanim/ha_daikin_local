@@ -89,6 +89,9 @@ class DaikinGapFill:
     daily_totals: dict[date, float]
     # Series holding that total on past days (the series itself for a total).
     total_statistic_id: str
+    # Share of the total given to this series when no past day can tell it
+    # (spread evenly between the adapters of a group, and cool / heat).
+    fallback_share: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +334,7 @@ class DaikinStatisticsWriter:
             targets,
             references,
             is_total=fill.total_statistic_id == item.statistic_id,
+            fallback_share=fill.fallback_share,
         )
         # Planning starts before the partly recorded day only when it is filled.
         anchor = (
@@ -687,6 +691,18 @@ def build_daikin_series(
         for back in range(2, len(week))
         if week[-1 - back] >= 0
     }
+    group = (entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip()
+    adapters = (
+        sum(
+            1
+            for other in hass.config_entries.async_entries(DOMAIN)
+            if (other.options.get(CONF_ENERGY_GROUP_ID) or "").strip() == group
+        )
+        if group
+        else 1
+    )
+    # Without past days to compare with: an even split of the real total.
+    fallback = {"energy": 1.0, "cool": 0.5, "heat": 0.5, "total": 1.0}
 
     def make(kind: str, by_day: dict[int, list[float] | None]) -> DaikinSeries | None:
         if by_day.get(0) is None:
@@ -705,7 +721,11 @@ def build_daikin_series(
             name=f"{title} {SERIES_SOURCES[kind][1]}",
             days=days,
             seed_entity_id=sensor_entity_id(hass, mac, kind),
-            gap_fill=DaikinGapFill(older, reference) if older else None,
+            gap_fill=(
+                DaikinGapFill(older, reference, fallback[kind] / max(1, adapters))
+                if older
+                else None
+            ),
         )
 
     series = [make("energy", energy), make("cool", cool), make("heat", heat)]

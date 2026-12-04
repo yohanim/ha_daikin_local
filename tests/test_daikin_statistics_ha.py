@@ -532,3 +532,64 @@ async def test_group_total_written_by_the_carrier_only(hass) -> None:
         True,
         salon_total,
     )
+
+
+@pytest.mark.asyncio
+async def test_missed_days_without_comparison_spread_evenly(recorder_mock, hass) -> None:
+    """No complete past day: the series' even share of the real total."""
+    from homeassistant.components.recorder.statistics import (
+        async_add_external_statistics,
+    )
+
+    from custom_components.daikin_local.external_statistics import (
+        DaikinGapFill,
+        _metadata,
+    )
+
+    await hass.config.async_set_time_zone("UTC")
+    today = dt_util.start_of_local_day()
+    yesterday, d2, d3 = (today - timedelta(days=n) for n in (1, 2, 3))
+    stat = "daikin_local:a0b1c2d3e4f5_cool"
+
+    # Series created on day-4 23:00, recorded until day-3 13:00 (0.1 kWh/h).
+    history = [
+        StatisticData(start=dt_util.as_utc(d3 + timedelta(hours=h)), sum=0.1 * (h + 2))
+        for h in range(-1, 14)
+    ]
+    async_add_external_statistics(hass, _metadata(stat, "Salon cool"), history)
+    await async_wait_recording_done(hass)
+
+    await DaikinStatisticsWriter(hass).async_write(
+        [
+            DaikinSeries(
+                statistic_id=stat,
+                name="Salon cool",
+                days=[DaikinDay(yesterday, [0.2] * 24)],
+                gap_fill=DaikinGapFill(
+                    {d3.date(): 12.0, d2.date(): 24.0},
+                    "daikin_local:a0b1c2d3e4f5_total",
+                    fallback_share=0.5,
+                ),
+            )
+        ],
+        now_utc=dt_util.as_utc(today - timedelta(seconds=1)),
+    )
+    await async_wait_recording_done(hass)
+
+    rows = dict(
+        await _hour_rows(
+            hass, stat, dt_util.as_utc(d3 - timedelta(hours=1)), dt_util.as_utc(today)
+        )
+    )
+    starts = sorted(rows)
+    hours = {
+        start: round(rows[start] - rows[prev], 3) for prev, start in pairwise(starts)
+    }
+
+    def day_hours(day):
+        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(24)]
+
+    # Day-3: half of 12 kWh, 1.4 kWh already recorded, 4.6 kWh over 10 hours.
+    assert day_hours(d3) == [0.1] * 14 + [0.46] * 10
+    assert day_hours(d2) == [0.5] * 24
+    assert day_hours(yesterday) == [0.2] * 24

@@ -655,14 +655,16 @@ def estimate_gap_days(
     references: list[GapReferenceDay],
     *,
     is_total: bool,
+    fallback_share: float | None = None,
 ) -> list[DaikinDay]:
     """Hourly estimates for days the series missed (Home Assistant down).
 
     The amount is the day's Daikin total, times this series' share of the
     total on equivalent days (same weekday, else any reference day). The
-    hours follow those days' average profile (evenly without one). A day
-    with no usable reference is left out, except for the total series,
-    whose amount is known.
+    hours follow those days' average profile (evenly without one). Without
+    any usable reference, ``fallback_share`` of the total is spread evenly
+    (the day is left out when it is None); the total series always gets
+    the whole known total.
 
     In a returned day, the first ``known_hours`` hours hold ``known_kwh``
     as a whole in hour 0: those rows exist already and are not rewritten.
@@ -680,6 +682,8 @@ def estimate_gap_days(
             total = sum(r.total_kwh or 0.0 for r in with_total)
             if total > 0:
                 share = sum(sum(r.hourly_kwh) for r in with_total) / total
+            elif fallback_share is not None:
+                share = fallback_share
         if share is None:
             continue
         profile = [sum(r.hourly_kwh[h] for r in pool) for h in range(24)]

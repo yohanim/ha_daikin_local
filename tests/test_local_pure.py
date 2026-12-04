@@ -700,11 +700,22 @@ def test_gap_day_falls_back_to_any_reference_day() -> None:
     assert day.hourly_kwh == pytest.approx([5.0 / 24] * 24, abs=1e-4)
 
 
-def test_gap_day_without_reference_left_empty_except_total() -> None:
-    target = [GapTarget(_GAP_DAY, 10.0)]
+def test_gap_day_without_reference_spreads_its_share_evenly() -> None:
+    target = [GapTarget(_GAP_DAY, 12.0)]
+    (day,) = estimate_gap_days(target, [], is_total=False, fallback_share=0.5)
+    assert day.hourly_kwh == pytest.approx([0.25] * 24, abs=1e-4)
+    (total,) = estimate_gap_days(target, [], is_total=True)
+    assert total.hourly_kwh == pytest.approx([0.5] * 24, abs=1e-4)
+    # Partly recorded: the rest of its share over the missing hours.
+    (partial,) = estimate_gap_days(
+        [GapTarget(_GAP_DAY, 12.0, known_hours=12, known_kwh=2.0)],
+        [],
+        is_total=False,
+        fallback_share=0.5,
+    )
+    assert partial.hourly_kwh[12:] == pytest.approx([4.0 / 12] * 12, abs=1e-4)
+    # No share given: nothing is made up.
     assert estimate_gap_days(target, [], is_total=False) == []
-    (day,) = estimate_gap_days(target, [], is_total=True)
-    assert day.hourly_kwh == pytest.approx([10.0 / 24] * 24, abs=1e-4)
 
 
 def test_total_gap_day_uses_known_total_and_profile() -> None:
