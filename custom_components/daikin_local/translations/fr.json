@@ -67,7 +67,7 @@
           "history_hours_to_correct": "Nombre d'heures précédentes à corriger",
           "history_auto_sync_grace_minutes": "Minutes d'attente après chaque heure pleine avant la synchro auto (heure locale)"
         },
-        "description": "Gérer les options de Daikin Local.",
+        "description": "Gérer les options de Daikin Local. Une fois que le tableau Énergie utilise les statistiques horaires Daikin de cette unité, les options de correction de l'historique des capteurs sont masquées et cette correction est en pause : elle n'est plus nécessaire. Remettre le tableau sur les capteurs les fait revenir.",
         "title": "Options Daikin"
       }
     }

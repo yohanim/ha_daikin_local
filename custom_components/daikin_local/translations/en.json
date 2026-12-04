@@ -67,7 +67,7 @@
           "history_hours_to_correct": "Number of previous hours to correct",
           "history_auto_sync_grace_minutes": "Wait this many minutes after each full hour before auto history sync (local time)"
         },
-        "description": "Manage Daikin Local options.",
+        "description": "Manage Daikin Local options. Once the Energy dashboard uses this unit's Daikin hourly statistics, the options for correcting the sensors' history are hidden and that correction is paused: it is no longer needed. Switching the dashboard back to the sensors brings them back.",
         "title": "Daikin AC options"
       }
     }

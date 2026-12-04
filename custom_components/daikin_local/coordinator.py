@@ -35,6 +35,7 @@ from .const import (
 )
 from .external_statistics import (
     DaikinStatisticsWriter,
+    async_energy_dashboard_uses_series,
     async_update_switch_issue,
     build_daikin_series,
     recorder_ready,
@@ -260,6 +261,9 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         # Daikin hourly statistics (``daikin_local:<mac>_<kind>``).
         self._daikin_stats: DaikinStatisticsWriter | None = DaikinStatisticsWriter(hass)
         self._daikin_day_guard = DaikinDayGuard()
+        # Auto history sync paused because the Energy dashboard uses this
+        # adapter's Daikin hourly series (logged once per change).
+        self._history_sync_paused = False
         self._integrated_total_energy = 0
         self._last_update_time = None
         self._last_power = 0
@@ -711,7 +715,11 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
             CONF_DAIKIN_HOURLY_STATISTICS, True
         ):
             await self._async_write_daikin_statistics(now)
-        should_auto_sync = auto_enabled and energy_refreshed
+        should_auto_sync = (
+            auto_enabled
+            and energy_refreshed
+            and not await self._async_history_sync_paused()
+        )
         if should_auto_sync:
             now_local = dt_util.as_local(now)
             slot = (now_local.year, now_local.month, now_local.day, now_local.hour)
@@ -720,6 +728,35 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                 self._auto_history_synced_ok = False
             await self._async_maybe_auto_history_sync(now_local)
         return data
+
+    async def _async_history_sync_paused(self) -> bool:
+        """Whether the auto history sync is paused for this adapter.
+
+        It is while the Energy dashboard uses this adapter's Daikin hourly
+        series: the sensors' statistics no longer feed it, and correcting them
+        is what caused spikes. Switching back resumes it.
+        """
+        try:
+            paused = await async_energy_dashboard_uses_series(
+                self.hass, self.device.mac
+            )
+        except Exception as err:  # noqa: BLE001
+            # Broad on purpose: when in doubt, keep correcting as configured.
+            _LOGGER.debug(
+                "[energy/history] Could not read the Energy dashboard settings: %s",
+                err,
+            )
+            paused = False
+        if paused != self._history_sync_paused:
+            self._history_sync_paused = paused
+            _LOGGER.info(
+                "[energy/history] Auto history sync %s for %s: the Energy dashboard "
+                "%s its Daikin hourly statistics",
+                "paused" if paused else "resumed",
+                self.name,
+                "uses" if paused else "no longer uses",
+            )
+        return paused
 
     async def _async_write_daikin_statistics(self, now: datetime) -> None:
         """Write Daikin's hourly data as this adapter's own hourly statistics.

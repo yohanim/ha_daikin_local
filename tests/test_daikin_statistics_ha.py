@@ -327,3 +327,90 @@ async def test_switch_repair_offered_then_fixed(recorder_mock, hass) -> None:
         {"stat_consumption": SERIES}
     ]
     assert issues.async_get_issue(DOMAIN, ISSUE_SWITCH_ENERGY_DASHBOARD) is None
+
+
+_HISTORY_OPTIONS = {
+    "auto_history_sync",
+    "insert_missing",
+    "history_skip_extra_hours",
+    "history_hours_to_correct",
+    "history_auto_sync_grace_minutes",
+}
+
+
+async def _use_in_dashboard(hass, stat: str) -> None:
+    from homeassistant.components.energy.data import async_get_manager
+
+    manager = await async_get_manager(hass)
+    await manager.async_update(
+        {"energy_sources": [], "device_consumption": [{"stat_consumption": stat}]}
+    )
+
+
+@pytest.mark.asyncio
+async def test_history_sync_pauses_while_dashboard_uses_series(hass) -> None:
+    from types import SimpleNamespace
+
+    from custom_components.daikin_local import coordinator as mod
+    from custom_components.daikin_local.external_statistics import (
+        async_energy_dashboard_uses_series,
+    )
+
+    mac = "70:66:55:73:26:9A"
+    coordinator = object.__new__(mod.DaikinCoordinator)
+    coordinator.hass = hass
+    coordinator.name = "salon"
+    coordinator.device = SimpleNamespace(mac=mac)
+    coordinator._history_sync_paused = False
+
+    await _use_in_dashboard(hass, "sensor.salon_energy")
+    assert not await async_energy_dashboard_uses_series(hass, mac)
+    assert not await coordinator._async_history_sync_paused()
+
+    await _use_in_dashboard(hass, "daikin_local:70665573269a_total")
+    assert await async_energy_dashboard_uses_series(hass, mac)
+    assert not await async_energy_dashboard_uses_series(hass, "70:66:55:73:2b:d4")
+    assert await coordinator._async_history_sync_paused()
+
+    # Switching back resumes it.
+    await _use_in_dashboard(hass, "sensor.salon_energy")
+    assert not await coordinator._async_history_sync_paused()
+
+
+@pytest.mark.asyncio
+async def test_options_hide_history_correction_once_switched(
+    hass, enable_custom_integrations
+) -> None:
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from custom_components.daikin_local.const import DOMAIN
+
+    options = {"auto_history_sync": True, "history_hours_to_correct": 5}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.0.2.10"},
+        options=options,
+        unique_id="70:66:55:73:26:9a",
+        title="Salon",
+    )
+    entry.add_to_hass(hass)
+
+    async def shown_fields(*, submit: bool) -> set[str]:
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        fields = {str(key) for key in result["data_schema"].schema}
+        if submit:
+            await hass.config_entries.options.async_configure(result["flow_id"], {})
+        else:
+            hass.config_entries.options.async_abort(result["flow_id"])
+        return fields
+
+    await _use_in_dashboard(hass, "sensor.salon_energy")
+    assert _HISTORY_OPTIONS <= await shown_fields(submit=False)
+
+    await _use_in_dashboard(hass, "daikin_local:70665573269a_energy")
+    shown = await shown_fields(submit=True)
+    assert not shown & _HISTORY_OPTIONS
+    assert "daikin_hourly_statistics" in shown
+    # Submitting the shorter form keeps the hidden values.
+    assert entry.options["auto_history_sync"] is True
+    assert entry.options["history_hours_to_correct"] == 5

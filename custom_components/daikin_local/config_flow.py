@@ -295,8 +295,37 @@ class FlowHandler(ConfigFlow, domain=DOMAIN):
         )
 
 
+# Options of the sensors' history correction, hidden once the Energy
+# dashboard uses this adapter's Daikin hourly statistics.
+_SENSOR_HISTORY_OPTIONS = frozenset(
+    {
+        CONF_AUTO_HISTORY_SYNC,
+        CONF_INSERT_MISSING,
+        CONF_HISTORY_SKIP_EXTRA_HOURS,
+        CONF_HISTORY_HOURS_TO_CORRECT,
+        CONF_HISTORY_AUTO_SYNC_GRACE_MINUTES,
+    }
+)
+
+
 class OptionsFlowHandler(OptionsFlow):
     """Handle options flow."""
+
+    async def _async_dashboard_switched(self) -> bool:
+        """Whether the Energy dashboard uses this adapter's Daikin series."""
+        from .external_statistics import async_energy_dashboard_uses_series
+
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        device = getattr(runtime, "device", None)
+        mac = getattr(device, "mac", None) or self.config_entry.unique_id
+        if not mac:
+            return False
+        try:
+            return await async_energy_dashboard_uses_series(self.hass, mac)
+        except Exception:
+            # Never block the options form: show every option when in doubt.
+            _LOGGER.debug("Could not read the Energy dashboard settings", exc_info=True)
+            return False
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -445,6 +474,14 @@ class OptionsFlowHandler(OptionsFlow):
                 ),
             }
         )
+
+        if await self._async_dashboard_switched():
+            # Left out of user_input, so the merge on submit keeps their values.
+            schema_dict = {
+                key: value
+                for key, value in schema_dict.items()
+                if key.schema not in _SENSOR_HISTORY_OPTIONS
+            }
 
         return self.async_show_form(
             step_id="init",

@@ -294,6 +294,24 @@ async def async_existing_statistic_ids(
     return queued | set(found)
 
 
+async def async_energy_dashboard_uses_series(hass: HomeAssistant, mac: str) -> bool:
+    """True when the Energy dashboard uses one of this adapter's Daikin series.
+
+    That is, the dashboard was switched for this adapter: correcting the
+    sensors' own statistics is no longer needed.
+    """
+    from homeassistant.components.energy.data import (
+        async_get_manager,
+    )
+
+    ids = {daikin_statistic_id(DOMAIN, mac, kind) for kind in SERIES_SOURCES}
+    prefs = (await async_get_manager(hass)).data or {}
+    return any(
+        item.get("stat_consumption") in ids
+        for item in prefs.get("device_consumption") or []
+    )
+
+
 async def async_swap_energy_dashboard(
     hass: HomeAssistant,
     mapping: dict[str, str],

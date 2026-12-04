@@ -13,7 +13,7 @@ A custom integration for Home Assistant to locally control Daikin air conditione
 - **Energy Management**: 
   - **Segmented tracking**: Heat / cool / total energy sensors per unit with `state_class=total_increasing` where applicable (Home Assistant does not allow `last_reset` on `total_increasing`; daily resets are reflected as counter drops in the state).
   - **Daikin hourly statistics** (on by default, recommended for the Energy dashboard): one hourly series per unit and counter, written straight from the unit's own hourly data. No spikes at the top of the hour, no later correction. Switching the Energy dashboard to them is one click in **Settings → Repairs** (see [Energy dashboard: Daikin hourly statistics](#energy-dashboard-daikin-hourly-statistics)).
-  - **Optional auto history sync** (off by default, for the sensors' own statistics): reuses Daikin hourly data to correct recent long-term statistics **once per local hour**, integrated into the normal polling loop.
+  - **Optional auto history sync** (off by default, for the sensors' own statistics; pauses by itself once the Energy dashboard uses the Daikin hourly statistics): reuses Daikin hourly data to correct recent long-term statistics **once per local hour**, integrated into the normal polling loop.
   - **Manual correction**: Services `daikin_local.sync_history` and `daikin_local.sync_total_history` to backfill or fix delayed Daikin data on demand.
 - **Diagnostics**:
   - Per-device **daily error counters** for pydaikin communication (disabled by default in the entity registry): `pydaikin_daily_poll_errors`, plus BRP069 per-domain counters `pydaikin_daily_state_poll_errors` and `pydaikin_daily_energy_poll_errors` (each failed `update_status` is counted on the **domain that was actually in flight**, including the first call in a state+energy tick).
@@ -131,7 +131,7 @@ The option **Daikin hourly statistics for the Energy dashboard** (on by default)
 
    The automatic methods replace each Daikin sensor by its series in **individual devices** only, keep the order, the display name (the sensor's name) and the "included in" relationships, and do not duplicate a device already listed. A Daikin sensor used as a *grid* source, in another dashboard or in an automation is left as is.
 4. **Check** the Energy dashboard for today. Hours from yesterday on come from the unit, and there is no spike at the top of the hour.
-5. **Then**: the hourly auto history sync (option) and the `sync_history` / `sync_total_history` actions only correct the sensors' own statistics. Turn the auto sync off unless you still use the sensors' statistics elsewhere.
+5. **Then**: nothing else to do. The hourly auto history sync only corrected the sensors' own statistics, so it pauses by itself for every unit whose series the Energy dashboard uses, and its options are hidden. Switching back to the sensors resumes it. The `sync_history` / `sync_total_history` actions still work when called.
 
 **Going back.** Run `daikin_local.switch_energy_dashboard` with `revert: true`, or pick the sensors again by hand. Nothing is lost: the sensors kept recording.
 
@@ -142,6 +142,8 @@ The option **Daikin hourly statistics for the Energy dashboard** (on by default)
 - **Disk use.** Each series holds one row per hour, like its sensor (about 1 MB per series and year of history).
 
 ### History synchronization of the sensors' statistics
+
+> Not needed once the Energy dashboard uses the [Daikin hourly statistics](#energy-dashboard-daikin-hourly-statistics): the auto sync then pauses by itself for that unit and its options are hidden. The Daikin series need no catch-up: every energy refresh rewrites yesterday and today from the unit.
 
 There are **two complementary ways** to correct history:
 
