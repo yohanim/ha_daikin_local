@@ -117,7 +117,7 @@ The Daikin hourly statistics avoid that entirely. For each unit, the integration
 | `daikin_local:<mac>_heat` | heating | heat energy consumption |
 | `daikin_local:<mac>_total` | the unit's daily total (`get_week_power`), spread over the hours like the cooling + heating buckets (of the whole energy group when `energy_group_id` is set); evenly when the unit only drew standby power. In an energy group, written by the adapter that carries the group total ([see below](#multiple-adapters-on-the-same-system-energy-grouping)) | compressor/total energy consumption |
 
-They are named after the device, e.g. *Salon Daikin energy*. The first time a series is written, it gets a copy of its sensor's whole hourly history (everything before yesterday), so it has no gap and switching the Energy dashboard to it keeps all past days. The sensors and their own statistics are not touched.
+They are named after the device, e.g. *Salon Daikin energy*. The first time a series is written, it gets a copy of its sensor's whole hourly history (everything before yesterday), so it has no gap and switching the Energy dashboard to it keeps all past days. If that history stops before yesterday, the missing days are estimated (see *Good to know*). On a brand-new installation, without any history, the series starts about a week back: the unit still knows each day's total, and those days are shaped like yesterday as the unit reports it. The sensors and their own statistics are not touched.
 
 The option **Daikin hourly statistics for the Energy dashboard** (on by default) controls this, per device.
 

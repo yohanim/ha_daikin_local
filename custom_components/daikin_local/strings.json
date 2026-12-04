@@ -56,7 +56,7 @@
           "energy_group_total_history_master": "Every adapter of a group reports the same total. Only the one with this option writes the Daikin total series (all of them when none has it); it is also the one corrected by sync_total_history.",
           "poll_interval_state_sec": "How often the state (mode, temperatures) is read.",
           "poll_interval_energy_sec": "How often consumption is read and the Daikin hourly statistics are written.",
-          "daikin_hourly_statistics": "Writes the unit's own hourly consumption as statistics (daikin_local:MAC_KIND for energy, cool, heat and total), starting from the sensors' history. Every energy refresh rewrites yesterday and today; days missed while Home Assistant was down are estimated from the unit's daily totals. Point the Energy dashboard at them from Settings → Repairs.",
+          "daikin_hourly_statistics": "Writes the unit's own hourly consumption as statistics (daikin_local:MAC_KIND for energy, cool, heat and total), starting from the sensors' history. Every energy refresh rewrites yesterday and today; days missed while Home Assistant was down, and on a first installation the past week, are estimated from the unit's daily totals. Point the Energy dashboard at them from Settings → Repairs.",
           "auto_history_sync": "Corrects the sensors' own statistics with Daikin's hourly data, at most once per local hour. Not needed once the Energy dashboard uses the Daikin hourly statistics.",
           "insert_missing": "When correcting, also create hours the recorder has not written yet. May rarely conflict with the recorder; actions can override it per call.",
           "history_skip_extra_hours": "Most recent finished hours left alone, on top of the current hour.",

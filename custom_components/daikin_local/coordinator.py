@@ -770,7 +770,7 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
             return
         now_local = dt_util.as_local(now)
         try:
-            write_total, total_id = await async_group_total_plan(
+            write_total, total_mac = await async_group_total_plan(
                 self.hass, self.config_entry, self.device.mac
             )
             series = build_daikin_series(
@@ -780,7 +780,7 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                 self._daikin_day_guard,
                 now_local,
                 write_total=write_total,
-                total_statistic_id=total_id,
+                total_mac=total_mac,
             )
             if not series:
                 return

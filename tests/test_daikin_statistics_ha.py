@@ -502,12 +502,11 @@ async def test_group_total_written_by_the_carrier_only(hass) -> None:
     chambre = add("70:66:55:73:2b:d4", **{CONF_ENERGY_GROUP_ID: "clim"})
     alone = add("00:11:22:33:44:55")
     salon_total = "daikin_local:70665573269a_total"
-    chambre_total = "daikin_local:706655732bd4_total"
 
     # Nobody carries the group total: everyone writes its own.
     assert await async_group_total_plan(hass, salon, salon.unique_id) == (
         True,
-        salon_total,
+        salon.unique_id,
     )
     hass.config_entries.async_update_entry(
         chambre,
@@ -518,11 +517,11 @@ async def test_group_total_written_by_the_carrier_only(hass) -> None:
     )
     assert await async_group_total_plan(hass, chambre, chambre.unique_id) == (
         True,
-        chambre_total,
+        chambre.unique_id,
     )
     assert await async_group_total_plan(hass, salon, salon.unique_id) == (
         False,
-        chambre_total,
+        chambre.unique_id,
     )
     assert (await async_group_total_plan(hass, alone, alone.unique_id))[0] is True
 
@@ -530,7 +529,7 @@ async def test_group_total_written_by_the_carrier_only(hass) -> None:
     await _use_in_dashboard(hass, salon_total)
     assert await async_group_total_plan(hass, salon, salon.unique_id) == (
         True,
-        salon_total,
+        salon.unique_id,
     )
 
 
@@ -593,3 +592,123 @@ async def test_missed_days_without_comparison_spread_evenly(recorder_mock, hass)
     assert day_hours(d3) == [0.1] * 14 + [0.46] * 10
     assert day_hours(d2) == [0.5] * 24
     assert day_hours(yesterday) == [0.2] * 24
+
+
+def _hours_by_start(rows: list[tuple]) -> dict:
+    sums = dict(rows)
+    starts = sorted(sums)
+    return {start: round(sums[start] - sums[prev], 3) for prev, start in pairwise(starts)}
+
+
+@pytest.mark.asyncio
+async def test_first_install_fills_after_copied_history(recorder_mock, hass) -> None:
+    """Case 1: the sensors' history stops before yesterday (HA was down)."""
+    from custom_components.daikin_local.external_statistics import DaikinGapFill
+
+    await hass.config.async_set_time_zone("UTC")
+    today = dt_util.start_of_local_day()
+    yesterday, d2, d3 = (today - timedelta(days=n) for n in (1, 2, 3))
+    stat = "daikin_local:a0b1c2d3e4f5_total"
+    sensor = "sensor.salon_total_energy"
+
+    history, running, hour = [], 0.0, d3 - timedelta(days=29)
+    while hour <= d3 + timedelta(hours=13):
+        running += 0.5
+        history.append(
+            StatisticData(start=dt_util.as_utc(hour), state=running, sum=running)
+        )
+        hour += timedelta(hours=1)
+    async_import_statistics(
+        hass,
+        StatisticMetaData(
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name=None,
+            source="recorder",
+            statistic_id=sensor,
+            unit_class="energy",
+            unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        ),
+        history,
+    )
+    await async_wait_recording_done(hass)
+
+    await DaikinStatisticsWriter(hass).async_write(
+        [
+            DaikinSeries(
+                statistic_id=stat,
+                name="Salon total",
+                days=[DaikinDay(yesterday, [1.0] * 24), DaikinDay(today, [1.0] * 24)],
+                seed_entity_id=sensor,
+                gap_fill=DaikinGapFill({d3.date(): 15.0, d2.date(): 24.0}, stat),
+            )
+        ],
+        now_utc=dt_util.as_utc(today + timedelta(hours=2)),
+    )
+    await async_wait_recording_done(hass)
+
+    hours = _hours_by_start(
+        await _hour_rows(
+            hass,
+            stat,
+            dt_util.as_utc(d3 - timedelta(hours=1)),
+            dt_util.as_utc(today + timedelta(days=1)),
+        )
+    )
+
+    def day_hours(day):
+        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(24)]
+
+    assert day_hours(d3) == [0.5] * 14 + [0.8] * 10  # copied, then estimated
+    assert day_hours(d2) == [1.0] * 24
+    assert day_hours(yesterday) == [1.0] * 24
+
+
+@pytest.mark.asyncio
+async def test_first_install_without_history_starts_a_week_back(
+    recorder_mock, hass
+) -> None:
+    """Case 2: no history at all; the unit's yesterday is the reference."""
+    from custom_components.daikin_local.external_statistics import DaikinGapFill
+    from custom_components.daikin_local.pure import GapReferenceDay
+
+    await hass.config.async_set_time_zone("UTC")
+    today = dt_util.start_of_local_day()
+    yesterday, d2, d3, d4 = (today - timedelta(days=n) for n in (1, 2, 3, 4))
+    stat = "daikin_local:a0b1c2d3e4f5_energy"
+    evening = [0.0] * 18 + [1.0] * 6  # 6 kWh of a 12 kWh total yesterday
+
+    await DaikinStatisticsWriter(hass).async_write(
+        [
+            DaikinSeries(
+                statistic_id=stat,
+                name="Salon energy",
+                days=[DaikinDay(yesterday, evening)],
+                gap_fill=DaikinGapFill(
+                    daily_totals={d4.date(): 6.0, d3.date(): 24.0, d2.date(): 12.0},
+                    total_statistic_id="daikin_local:a0b1c2d3e4f5_total",
+                    fallback_share=1.0,
+                    recent=(GapReferenceDay(yesterday.weekday(), evening, 12.0),),
+                ),
+            )
+        ],
+        now_utc=dt_util.as_utc(today - timedelta(seconds=1)),
+    )
+    await async_wait_recording_done(hass)
+
+    rows = await _hour_rows(
+        hass, stat, dt_util.as_utc(d4 - timedelta(days=1)), dt_util.as_utc(today)
+    )
+    assert rows[0] == (dt_util.as_utc(d4), 0.0)  # the series starts at day-4
+    assert len(rows) == 4 * 24
+    hours = _hours_by_start(rows)
+
+    def evening_of(day):
+        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(18, 24)]
+
+    # Half of each day's total (yesterday's share), in yesterday's hours.
+    assert evening_of(d4) == [0.5] * 6
+    assert evening_of(d3) == [2.0] * 6
+    assert evening_of(d2) == [1.0] * 6
+    assert evening_of(yesterday) == [1.0] * 6
+    assert rows[-1][1] == pytest.approx(3 + 12 + 6 + 6)
