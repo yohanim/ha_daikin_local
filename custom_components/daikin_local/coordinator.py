@@ -36,6 +36,7 @@ from .const import (
 from .external_statistics import (
     DaikinStatisticsWriter,
     async_energy_dashboard_uses_series,
+    async_group_total_plan,
     async_update_switch_issue,
     build_daikin_series,
     recorder_ready,
@@ -769,12 +770,17 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
             return
         now_local = dt_util.as_local(now)
         try:
+            write_total, total_id = await async_group_total_plan(
+                self.hass, self.config_entry, self.device.mac
+            )
             series = build_daikin_series(
                 self.hass,
                 self.config_entry,
                 self.device,
                 self._daikin_day_guard,
                 now_local,
+                write_total=write_total,
+                total_statistic_id=total_id,
             )
             if not series:
                 return

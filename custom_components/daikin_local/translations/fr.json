@@ -29,24 +29,6 @@
         },
         "description": "Modifiez l'adresse IP, le délai de connexion ou l'intervalle de mise à jour.",
         "title": "Reconfigurer Daikin"
-      },
-      "init": {
-        "data": {
-          "connection_timeout": "Délai de connexion HTTP (secondes)",
-          "poll_interval_sec": "Intervalle de mise à jour (secondes)",
-          "energy_group_id": "Identifiant de groupe énergie (optionnel)",
-          "energy_group_total_history_master": "Maître pour la correction du total (groupe énergie)",
-          "poll_interval_state_sec": "Intervalle de polling (état) (secondes)",
-          "poll_interval_energy_sec": "Intervalle de polling (énergie) (secondes)",
-          "daikin_hourly_statistics": "Statistiques horaires Daikin pour le tableau Énergie (recommandé)",
-          "auto_history_sync": "Synchronisation automatique horaire des stats d'énergie (recorder)",
-          "insert_missing": "Autoriser l'insertion des créneaux horaires manquants (stats)",
-          "history_skip_extra_hours": "Heures supplémentaires à ignorer (l'heure en cours est toujours ignorée)",
-          "history_hours_to_correct": "Nombre d'heures précédentes à corriger",
-          "history_auto_sync_grace_minutes": "Minutes d'attente après chaque heure pleine avant la synchro auto (heure locale)"
-        },
-        "description": "Le délai de connexion et l'intervalle de mise à jour peuvent remplacer les valeurs définies à l'ajout. Pour les BRP069 avec énergie, la planification utilise les intervalles état et énergie plutôt qu'un seul intervalle global. La synchro auto d'historique s'exécute après les rafraîchissements énergie : correction LTS au plus une fois par heure locale (nouvelle tentative au prochain rafraîchissement énergie si échec). « Délai après l'heure » : ne pas corriger pendant les premières minutes de chaque heure (laisse le temps à Daikin ou au recorder après le passage à l'heure). « Insertion manquants » : autoriser la création de lignes pour les heures sans donnée (rare conflit avec le recorder ; les services peuvent surcharger). Statistiques horaires Daikin : l'intégration écrit les données horaires de l'unité dans des statistiques daikin_local:MAC_TYPE (énergie, froid, chaud, total), initialisées avec l'historique des capteurs ; faites-y pointer le tableau Énergie (service daikin_local.switch_energy_dashboard) et la synchro auto d'historique devient inutile.",
-        "title": "Options Daikin"
       }
     }
   },
@@ -57,7 +39,7 @@
           "connection_timeout": "Délai de connexion HTTP (secondes)",
           "poll_interval_sec": "Intervalle de mise à jour (secondes)",
           "energy_group_id": "Identifiant de groupe énergie (optionnel)",
-          "energy_group_total_history_master": "Maître pour la correction du total (groupe énergie)",
+          "energy_group_total_history_master": "Porte le total de ce groupe énergie",
           "poll_interval_state_sec": "Intervalle de polling (état) (secondes)",
           "poll_interval_energy_sec": "Intervalle de polling (énergie) (secondes)",
           "daikin_hourly_statistics": "Statistiques horaires Daikin pour le tableau Énergie (recommandé)",
@@ -66,6 +48,20 @@
           "history_skip_extra_hours": "Heures supplémentaires à ignorer (l'heure en cours est toujours ignorée)",
           "history_hours_to_correct": "Nombre d'heures précédentes à corriger",
           "history_auto_sync_grace_minutes": "Minutes d'attente après chaque heure pleine avant la synchro auto (heure locale)"
+        },
+        "data_description": {
+          "connection_timeout": "Remplace la valeur de la configuration initiale.",
+          "poll_interval_sec": "Remplace la valeur de la configuration initiale. Les adaptateurs BRP069 avec énergie utilisent plutôt les deux intervalles ci-dessous.",
+          "energy_group_id": "Même identifiant sur tous les adaptateurs d'un même système multi-split (un groupe extérieur). Ils partagent alors un seul total, réparti sur les heures comme le froid et le chaud de tous.",
+          "energy_group_total_history_master": "Tous les adaptateurs d'un groupe donnent le même total. Seul celui qui a cette option écrit la série total Daikin (tous s'il n'y en a aucun) ; c'est aussi lui que corrige sync_total_history.",
+          "poll_interval_state_sec": "Fréquence de lecture de l'état (mode, températures).",
+          "poll_interval_energy_sec": "Fréquence de lecture de la consommation et d'écriture des statistiques horaires Daikin.",
+          "daikin_hourly_statistics": "Écrit la consommation horaire de l'unité comme statistiques (daikin_local:MAC_KIND pour énergie, froid, chaud et total), en partant de l'historique des capteurs. Chaque rafraîchissement énergie réécrit hier et aujourd'hui ; les jours manqués pendant un arrêt de Home Assistant sont estimés à partir des totaux journaliers de l'unité. Basculez le tableau Énergie dessus depuis Paramètres → Réparations.",
+          "auto_history_sync": "Corrige les statistiques des capteurs avec les données horaires Daikin, au plus une fois par heure locale. Inutile une fois que le tableau Énergie utilise les statistiques horaires Daikin.",
+          "insert_missing": "Lors d'une correction, crée aussi les heures que le recorder n'a pas encore écrites. Peut rarement entrer en conflit avec le recorder ; les actions peuvent le changer à chaque appel.",
+          "history_skip_extra_hours": "Dernières heures terminées laissées de côté, en plus de l'heure en cours.",
+          "history_hours_to_correct": "Heures corrigées juste avant celles laissées de côté.",
+          "history_auto_sync_grace_minutes": "Minutes d'attente après chaque heure pleine, le temps que l'unité et le recorder se stabilisent."
         },
         "description": "Gérer les options de Daikin Local. Une fois que le tableau Énergie utilise les statistiques horaires Daikin de cette unité, les options de correction de l'historique des capteurs sont masquées et cette correction est en pause : elle n'est plus nécessaire. Remettre le tableau sur les capteurs les fait revenir.",
         "title": "Options Daikin"

@@ -618,6 +618,82 @@ def plan_daikin_rows(
     return rows
 
 
+# How far back equivalent days are looked for when filling a gap.
+DAIKIN_GAP_REFERENCE_DAYS = 28
+
+
+@dataclass(frozen=True, slots=True)
+class GapReferenceDay:
+    """A complete past day of a series, used to estimate a missing one."""
+
+    weekday: int  # 0 = Monday
+    hourly_kwh: list[float]  # this series, 24 values
+    total_kwh: float | None  # the reference total that day (None: unknown)
+
+
+@dataclass(frozen=True, slots=True)
+class GapTarget:
+    """A day to fill: its known daily total and the hours already recorded."""
+
+    day_start: datetime  # timezone-aware local midnight
+    daily_total_kwh: float  # Daikin's total for that day (``datas``)
+    known_hours: int = 0  # hours already recorded at the start of the day
+    known_kwh: float = 0.0  # what those hours hold for this series
+
+
+def _spread(amount: float, weights: list[float]) -> list[float]:
+    weight = sum(weights)
+    if not weights:
+        return []
+    if weight <= 0:
+        return [round(amount / len(weights), 4)] * len(weights)
+    return [round(amount * w / weight, 4) for w in weights]
+
+
+def estimate_gap_days(
+    targets: list[GapTarget],
+    references: list[GapReferenceDay],
+    *,
+    is_total: bool,
+) -> list[DaikinDay]:
+    """Hourly estimates for days the series missed (Home Assistant down).
+
+    The amount is the day's Daikin total, times this series' share of the
+    total on equivalent days (same weekday, else any reference day). The
+    hours follow those days' average profile (evenly without one). A day
+    with no usable reference is left out, except for the total series,
+    whose amount is known.
+
+    In a returned day, the first ``known_hours`` hours hold ``known_kwh``
+    as a whole in hour 0: those rows exist already and are not rewritten.
+    """
+    out: list[DaikinDay] = []
+    for target in targets:
+        weekday = target.day_start.weekday()
+        same = [r for r in references if r.weekday == weekday]
+        pool = same or references
+        share: float | None = 1.0 if is_total else None
+        if not is_total:
+            with_total = [r for r in same if r.total_kwh] or [
+                r for r in references if r.total_kwh
+            ]
+            total = sum(r.total_kwh or 0.0 for r in with_total)
+            if total > 0:
+                share = sum(sum(r.hourly_kwh) for r in with_total) / total
+        if share is None:
+            continue
+        profile = [sum(r.hourly_kwh[h] for r in pool) for h in range(24)]
+        if not sum(profile) and pool is same and references:
+            profile = [sum(r.hourly_kwh[h] for r in references) for h in range(24)]
+        known_hours = max(0, min(24, target.known_hours))
+        remaining = max(0.0, target.daily_total_kwh * share - target.known_kwh)
+        hours = [0.0] * known_hours + _spread(remaining, profile[known_hours:])
+        if known_hours:
+            hours[0] = target.known_kwh
+        out.append(DaikinDay(target.day_start, hours))
+    return out
+
+
 def changed_rows(
     rows: list[PlannedLtsRow], written: dict[datetime, tuple[float, float]]
 ) -> list[PlannedLtsRow]:

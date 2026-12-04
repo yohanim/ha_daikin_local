@@ -17,7 +17,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.components import recorder
@@ -34,14 +34,19 @@ from .const import (
     ATTR_HEAT_ENERGY,
     ATTR_TOTAL_ENERGY_TODAY,
     CONF_ENERGY_GROUP_ID,
+    CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER,
     DOMAIN,
 )
 from .pure import (
+    DAIKIN_GAP_REFERENCE_DAYS,
     DaikinDay,
     DaikinDayGuard,
+    GapReferenceDay,
+    GapTarget,
     changed_rows,
     daikin_hours_kwh,
     daikin_statistic_id,
+    estimate_gap_days,
     plan_daikin_rows,
     scale_hourly_profile,
     swap_device_consumption_stats,
@@ -77,6 +82,16 @@ SERIES_SOURCES: dict[str, tuple[str, str]] = {
 
 
 @dataclass(frozen=True, slots=True)
+class DaikinGapFill:
+    """What is needed to estimate days missed while nothing was recorded."""
+
+    # Local day -> Daikin's total for that day (kWh), days before the window.
+    daily_totals: dict[date, float]
+    # Series holding that total on past days (the series itself for a total).
+    total_statistic_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class DaikinSeries:
     """One series to write: id, display name, hourly data and seed source."""
 
@@ -84,6 +99,16 @@ class DaikinSeries:
     name: str
     days: list[DaikinDay]  # consecutive local days, oldest first
     seed_entity_id: str | None = None
+    gap_fill: DaikinGapFill | None = None
+
+
+def _row_start(row: dict[str, Any]) -> datetime | None:
+    start = row.get("start")
+    if start is None:
+        return None
+    if not isinstance(start, datetime):
+        start = dt_util.utc_from_timestamp(float(start))
+    return dt_util.as_utc(start)
 
 
 def recorder_ready(hass: HomeAssistant) -> bool:
@@ -196,13 +221,15 @@ class DaikinStatisticsWriter:
                 _UNITS,
                 {"sum"},
             )
-            sums = [
-                row["sum"]
+            found = [
+                (start, float(row["sum"]))
                 for row in before.get(item.statistic_id) or []
-                if row.get("sum") is not None
+                if row.get("sum") is not None and (start := _row_start(row))
             ]
-            if sums:
-                anchor = float(sums[-1])
+            if found:
+                anchor = await self._async_fill_gap(
+                    item, metadata, window_start, *found[-1]
+                )
                 break
         if anchor is None:
             last = await instance.async_add_executor_job(
@@ -220,6 +247,127 @@ class DaikinStatisticsWriter:
                 anchor = await self._async_seed(item, window_start, metadata)
         self._anchors[item.statistic_id] = (window_start, anchor)
         return anchor
+
+    async def _async_hourly_sums(
+        self, statistic_id: str, start: datetime, end: datetime
+    ) -> dict[datetime, float]:
+        """``row start -> sum`` of one series for ``start <= row start < end``."""
+        from homeassistant.components.recorder.statistics import (
+            statistics_during_period,
+        )
+
+        rows = await recorder.get_instance(self._hass).async_add_executor_job(
+            statistics_during_period,
+            self._hass,
+            start,
+            end - timedelta(seconds=1),
+            {statistic_id},
+            "hour",
+            _UNITS,
+            {"sum"},
+        )
+        return {
+            start_: float(row["sum"])
+            for row in rows.get(statistic_id) or []
+            if row.get("sum") is not None and (start_ := _row_start(row))
+        }
+
+    async def _async_fill_gap(
+        self,
+        item: DaikinSeries,
+        metadata: Any,
+        window_start: datetime,
+        last_start: datetime,
+        last_sum: float,
+    ) -> float:
+        """Estimate the hours missed before the window; return the new anchor.
+
+        Nothing is recorded while Home Assistant is down, and the unit only
+        keeps today and yesterday hour by hour. Missed days still within its
+        daily totals (about a week) are filled like equivalent days.
+        """
+        from homeassistant.components.recorder.statistics import (
+            StatisticData,
+            async_add_external_statistics,
+        )
+
+        fill = item.gap_fill
+        first_missing = last_start + timedelta(hours=1)
+        if fill is None or not fill.daily_totals or first_missing >= window_start:
+            return last_sum
+        first_day = dt_util.start_of_local_day(dt_util.as_local(first_missing))
+        ref_start = dt_util.as_utc(first_day) - timedelta(
+            days=DAIKIN_GAP_REFERENCE_DAYS, hours=1
+        )
+        sums = await self._async_hourly_sums(
+            item.statistic_id, ref_start, first_missing
+        )
+        totals = (
+            sums
+            if fill.total_statistic_id == item.statistic_id
+            else await self._async_hourly_sums(
+                fill.total_statistic_id, ref_start, dt_util.as_utc(first_day)
+            )
+        )
+        references = _reference_days(sums, totals, first_day)
+
+        targets: list[GapTarget] = []
+        partial_before: float | None = None
+        day = first_day
+        while day < window_start:
+            next_day = dt_util.start_of_local_day(day + timedelta(hours=36))
+            total = fill.daily_totals.get(day.date())
+            if day == first_day and first_missing > dt_util.as_utc(day):
+                # Partly recorded: only what is left of the day is missing.
+                before = sums.get(dt_util.as_utc(day) - timedelta(hours=1))
+                if total is not None and before is not None:
+                    known = (first_missing - dt_util.as_utc(day)) // timedelta(hours=1)
+                    targets.append(GapTarget(day, total, known, last_sum - before))
+                    partial_before = before
+            elif total is not None:
+                targets.append(GapTarget(day, total))
+            day = next_day
+        days = estimate_gap_days(
+            targets,
+            references,
+            is_total=fill.total_statistic_id == item.statistic_id,
+        )
+        # Planning starts before the partly recorded day only when it is filled.
+        anchor = (
+            partial_before
+            if partial_before is not None and days and days[0].day_start == first_day
+            else last_sum
+        )
+        rows = [
+            row
+            for row in plan_daikin_rows(
+                days, anchor_sum=anchor, now_utc=window_start - timedelta(seconds=1)
+            )
+            if row.start > last_start
+        ]
+        if not rows:
+            return last_sum
+        async_add_external_statistics(
+            self._hass,
+            metadata,
+            [
+                StatisticData(
+                    start=row.start,
+                    state=row.state,
+                    sum=row.sum,
+                    last_reset=row.last_reset,
+                )
+                for row in rows
+            ],
+        )
+        _LOGGER.info(
+            "[energy/statistics] %s: estimated %s missed hours (%.2f kWh) from "
+            "Daikin's daily totals and equivalent days",
+            item.statistic_id,
+            len(rows),
+            rows[-1].sum - last_sum,
+        )
+        return rows[-1].sum
 
     async def _async_seed(
         self, item: DaikinSeries, window_start: datetime, metadata: Any
@@ -272,6 +420,47 @@ class DaikinStatisticsWriter:
         return float(seed[-1]["sum"]) if seed else 0.0
 
 
+def _reference_days(
+    sums: dict[datetime, float], totals: dict[datetime, float], before: datetime
+) -> list[GapReferenceDay]:
+    """Complete past days of a series (and its total) before ``before``.
+
+    Days with a missing hour, a negative hour (old corrections) or a clock
+    change are left out.
+    """
+
+    def hours(table: dict[datetime, float], day: datetime) -> list[float] | None:
+        start = dt_util.as_utc(day)
+        prev = table.get(start - timedelta(hours=1))
+        out = []
+        for h in range(24):
+            cur = table.get(start + timedelta(hours=h))
+            if prev is None or cur is None or cur < prev:
+                return None
+            out.append(cur - prev)
+            prev = cur
+        return out
+
+    refs: list[GapReferenceDay] = []
+    for back in range(1, DAIKIN_GAP_REFERENCE_DAYS + 1):
+        day = dt_util.start_of_local_day(before.date() - timedelta(days=back))
+        next_day = dt_util.start_of_local_day(before.date() - timedelta(days=back - 1))
+        if dt_util.as_utc(next_day) - dt_util.as_utc(day) != timedelta(hours=24):
+            continue
+        series = hours(sums, day)
+        if series is None:
+            continue
+        total = series if totals is sums else hours(totals, day)
+        refs.append(
+            GapReferenceDay(
+                weekday=day.weekday(),
+                hourly_kwh=series,
+                total_kwh=sum(total) if total is not None else None,
+            )
+        )
+    return refs
+
+
 async def async_existing_statistic_ids(
     hass: HomeAssistant, statistic_ids: set[str]
 ) -> set[str]:
@@ -294,22 +483,62 @@ async def async_existing_statistic_ids(
     return queued | set(found)
 
 
+async def _async_dashboard_stat_ids(hass: HomeAssistant) -> set[str]:
+    """Statistic ids of the Energy dashboard's individual devices."""
+    from homeassistant.components.energy.data import (
+        async_get_manager,
+    )
+
+    prefs = (await async_get_manager(hass)).data or {}
+    return {
+        item.get("stat_consumption")
+        for item in prefs.get("device_consumption") or []
+        if item.get("stat_consumption")
+    }
+
+
 async def async_energy_dashboard_uses_series(hass: HomeAssistant, mac: str) -> bool:
     """True when the Energy dashboard uses one of this adapter's Daikin series.
 
     That is, the dashboard was switched for this adapter: correcting the
     sensors' own statistics is no longer needed.
     """
-    from homeassistant.components.energy.data import (
-        async_get_manager,
-    )
-
     ids = {daikin_statistic_id(DOMAIN, mac, kind) for kind in SERIES_SOURCES}
-    prefs = (await async_get_manager(hass)).data or {}
-    return any(
-        item.get("stat_consumption") in ids
-        for item in prefs.get("device_consumption") or []
+    return bool(ids & await _async_dashboard_stat_ids(hass))
+
+
+def _entry_mac(entry: ConfigEntry) -> str | None:
+    device = getattr(getattr(entry, "runtime_data", None), "device", None)
+    return getattr(device, "mac", None) or entry.unique_id
+
+
+async def async_group_total_plan(
+    hass: HomeAssistant, entry: ConfigEntry, mac: str
+) -> tuple[bool, str]:
+    """Whether this adapter writes its total series, and the group's total id.
+
+    In an energy group every adapter reports the same total: only the one
+    that carries the group total writes it (all do when none is chosen). An
+    adapter keeps writing its own while the Energy dashboard uses it.
+    """
+    own = daikin_statistic_id(DOMAIN, mac, "total")
+    group = (entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip()
+    if not group or entry.options.get(CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False):
+        return True, own
+    carrier = next(
+        (
+            other
+            for other in hass.config_entries.async_entries(DOMAIN)
+            if other.entry_id != entry.entry_id
+            and (other.options.get(CONF_ENERGY_GROUP_ID) or "").strip() == group
+            and other.options.get(CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False)
+        ),
+        None,
     )
+    carrier_mac = _entry_mac(carrier) if carrier is not None else None
+    if carrier_mac is None or own in await _async_dashboard_stat_ids(hass):
+        return True, own
+    return False, daikin_statistic_id(DOMAIN, carrier_mac, "total")
 
 
 async def async_swap_energy_dashboard(
@@ -416,11 +645,16 @@ def build_daikin_series(
     device: Any,
     guard: DaikinDayGuard,
     now_local: datetime,
+    *,
+    write_total: bool = True,
+    total_statistic_id: str | None = None,
 ) -> list[DaikinSeries]:
     """Series to write for one adapter from its current Daikin data.
 
     Empty when the adapter has no hourly data or its days do not line up with
     Home Assistant's dates yet (see :class:`DaikinDayGuard`).
+    ``write_total`` and ``total_statistic_id`` come from
+    :func:`async_group_total_plan`.
     """
     values = device.values
     cool = {
@@ -444,6 +678,15 @@ def build_daikin_series(
     starts = {0: today_start, 1: yesterday_start}
     mac = device.mac
     title = entry.title or str(values.get("name", DOMAIN))
+    own_total = daikin_statistic_id(DOMAIN, mac, "total")
+    # Daikin's daily totals (Wh, today last): days before yesterday fill gaps.
+    week = parse_daikin_list(values.get("datas", []))
+    today_date = today_start.date()
+    older = {
+        today_date - timedelta(days=back): week[-1 - back] / 1000
+        for back in range(2, len(week))
+        if week[-1 - back] >= 0
+    }
 
     def make(kind: str, by_day: dict[int, list[float] | None]) -> DaikinSeries | None:
         if by_day.get(0) is None:
@@ -455,17 +698,20 @@ def build_daikin_series(
             for d in (1, 0)
             if by_day.get(d) is not None
         ]
+        statistic_id = daikin_statistic_id(DOMAIN, mac, kind)
+        reference = statistic_id if kind == "total" else total_statistic_id or own_total
         return DaikinSeries(
-            statistic_id=daikin_statistic_id(DOMAIN, mac, kind),
+            statistic_id=statistic_id,
             name=f"{title} {SERIES_SOURCES[kind][1]}",
             days=days,
             seed_entity_id=sensor_entity_id(hass, mac, kind),
+            gap_fill=DaikinGapFill(older, reference) if older else None,
         )
 
     series = [make("energy", energy), make("cool", cool), make("heat", heat)]
 
     totals = {0: _device_total(device, "today"), 1: _device_total(device, "yesterday")}
-    if totals[0] is not None:
+    if write_total and totals[0] is not None:
         grouped = bool((entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip())
         hours = {0: now_local.hour + 1, 1: 24}
         total_by_day: dict[int, list[float] | None] = {}

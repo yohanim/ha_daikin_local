@@ -29,24 +29,6 @@
         },
         "description": "Update the IP address, connection timeout, or update interval.",
         "title": "Reconfigure Daikin AC"
-      },
-      "init": {
-        "data": {
-          "connection_timeout": "Connection timeout (seconds)",
-          "poll_interval_sec": "Update interval (seconds)",
-          "energy_group_id": "Energy group id (optional)",
-          "energy_group_total_history_master": "Total history master for this energy group",
-          "poll_interval_state_sec": "State polling interval (seconds)",
-          "poll_interval_energy_sec": "Energy polling interval (seconds)",
-          "daikin_hourly_statistics": "Daikin hourly statistics for the Energy dashboard (recommended)",
-          "auto_history_sync": "Hourly auto-sync of energy statistics to the recorder",
-          "insert_missing": "Allow inserting missing hourly statistics rows",
-          "history_skip_extra_hours": "Additional hours to skip (current hour is always skipped)",
-          "history_hours_to_correct": "Number of previous hours to correct",
-          "history_auto_sync_grace_minutes": "Wait this many minutes after each full hour before auto history sync (local time)"
-        },
-        "description": "Connection timeout and update interval can override the values from initial setup when set here. For BRP069 adapters with energy support, scheduling uses state vs energy intervals instead of a single global interval. Auto history sync runs after energy refreshes: LTS correction is attempted at most once per local hour (retried on the next energy refresh if it fails). Use the grace period to skip the first minutes of each hour so Daikin or the recorder can settle after the boundary. Insert missing: when correcting history, allow creating LTS rows for hours that do not exist yet (may rarely conflict with the recorder; services can override per call). Daikin hourly statistics: the integration writes Daikin's own hourly data as statistics named daikin_local:MAC_KIND (energy, cool, heat, total), seeded with the sensors' history; point the Energy dashboard at them (service daikin_local.switch_energy_dashboard) and the auto history sync is no longer needed.",
-        "title": "Daikin AC options"
       }
     }
   },
@@ -57,7 +39,7 @@
           "connection_timeout": "Connection timeout (seconds)",
           "poll_interval_sec": "Update interval (seconds)",
           "energy_group_id": "Energy group id (optional)",
-          "energy_group_total_history_master": "Total history master for this energy group",
+          "energy_group_total_history_master": "Carries this energy group's total",
           "poll_interval_state_sec": "State polling interval (seconds)",
           "poll_interval_energy_sec": "Energy polling interval (seconds)",
           "daikin_hourly_statistics": "Daikin hourly statistics for the Energy dashboard (recommended)",
@@ -66,6 +48,20 @@
           "history_skip_extra_hours": "Additional hours to skip (current hour is always skipped)",
           "history_hours_to_correct": "Number of previous hours to correct",
           "history_auto_sync_grace_minutes": "Wait this many minutes after each full hour before auto history sync (local time)"
+        },
+        "data_description": {
+          "connection_timeout": "Overrides the value from the initial setup.",
+          "poll_interval_sec": "Overrides the value from the initial setup. BRP069 adapters with energy support use the two intervals below instead.",
+          "energy_group_id": "Same id on every adapter of one multi-split system (one outdoor unit). They then share one total, spread over the hours like the cooling and heating of all of them.",
+          "energy_group_total_history_master": "Every adapter of a group reports the same total. Only the one with this option writes the Daikin total series (all of them when none has it); it is also the one corrected by sync_total_history.",
+          "poll_interval_state_sec": "How often the state (mode, temperatures) is read.",
+          "poll_interval_energy_sec": "How often consumption is read and the Daikin hourly statistics are written.",
+          "daikin_hourly_statistics": "Writes the unit's own hourly consumption as statistics (daikin_local:MAC_KIND for energy, cool, heat and total), starting from the sensors' history. Every energy refresh rewrites yesterday and today; days missed while Home Assistant was down are estimated from the unit's daily totals. Point the Energy dashboard at them from Settings → Repairs.",
+          "auto_history_sync": "Corrects the sensors' own statistics with Daikin's hourly data, at most once per local hour. Not needed once the Energy dashboard uses the Daikin hourly statistics.",
+          "insert_missing": "When correcting, also create hours the recorder has not written yet. May rarely conflict with the recorder; actions can override it per call.",
+          "history_skip_extra_hours": "Most recent finished hours left alone, on top of the current hour.",
+          "history_hours_to_correct": "Hours corrected right before the skipped ones.",
+          "history_auto_sync_grace_minutes": "Minutes to wait after each full hour, so the unit and the recorder can settle."
         },
         "description": "Manage Daikin Local options. Once the Energy dashboard uses this unit's Daikin hourly statistics, the options for correcting the sensors' history are hidden and that correction is paused: it is no longer needed. Switching the dashboard back to the sensors brings them back.",
         "title": "Daikin AC options"

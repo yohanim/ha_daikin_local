@@ -28,6 +28,8 @@ from custom_components.daikin_local.pure import (
     ATTR_DAYS_AGO,
     DaikinDay,
     DaikinDayGuard,
+    GapReferenceDay,
+    GapTarget,
     HourlyEnergySegment,
     PlannedLtsRow,
     StoredLtsRow,
@@ -39,6 +41,7 @@ from custom_components.daikin_local.pure import (
     daikin_statistic_id,
     daily_states_match,
     domain_poll_intervals_sec,
+    estimate_gap_days,
     format_target_temperature,
     group_has_master,
     history_auto_sync_deferred_by_grace,
@@ -664,3 +667,69 @@ def test_day_guard_midday_glitch_does_not_block() -> None:
     # Truncated answer at noon: not a day shift.
     assert guard.ok_to_write(_local(12), 1.0, ("a",))
     assert guard.ok_to_write(_local(12, 5), 5.2, ("a",))
+
+
+# --- Gap filling (days missed while Home Assistant was down) ---------------
+
+# 2026-12-02 is a Wednesday.
+_GAP_DAY = datetime(2026, 12, 2, tzinfo=_TZ)
+_EVENING = [0.0] * 18 + [1.0] * 6  # 6 kWh, 18:00-24:00
+_FLAT = [0.25] * 24  # 6 kWh
+
+
+def _ref(weekday: int, hours: list[float], total: float | None) -> GapReferenceDay:
+    return GapReferenceDay(weekday=weekday, hourly_kwh=hours, total_kwh=total)
+
+
+def test_gap_day_follows_same_weekday_share_and_profile() -> None:
+    refs = [
+        _ref(2, _EVENING, 12.0),  # Wednesdays: this series is half the total
+        _ref(2, _EVENING, 12.0),
+        _ref(3, _FLAT, 6.0),  # other days: all of it, flat
+    ]
+    (day,) = estimate_gap_days([GapTarget(_GAP_DAY, 10.0)], refs, is_total=False)
+    assert day.day_start == _GAP_DAY
+    assert sum(day.hourly_kwh) == pytest.approx(5.0, abs=1e-3)
+    assert day.hourly_kwh[:18] == [0.0] * 18
+    assert day.hourly_kwh[18:] == pytest.approx([5.0 / 6] * 6, abs=1e-4)
+
+
+def test_gap_day_falls_back_to_any_reference_day() -> None:
+    refs = [_ref(4, _FLAT, 12.0)]
+    (day,) = estimate_gap_days([GapTarget(_GAP_DAY, 10.0)], refs, is_total=False)
+    assert day.hourly_kwh == pytest.approx([5.0 / 24] * 24, abs=1e-4)
+
+
+def test_gap_day_without_reference_left_empty_except_total() -> None:
+    target = [GapTarget(_GAP_DAY, 10.0)]
+    assert estimate_gap_days(target, [], is_total=False) == []
+    (day,) = estimate_gap_days(target, [], is_total=True)
+    assert day.hourly_kwh == pytest.approx([10.0 / 24] * 24, abs=1e-4)
+
+
+def test_total_gap_day_uses_known_total_and_profile() -> None:
+    refs = [_ref(2, _EVENING, 6.0)]
+    (day,) = estimate_gap_days([GapTarget(_GAP_DAY, 9.0)], refs, is_total=True)
+    assert sum(day.hourly_kwh) == pytest.approx(9.0, abs=1e-3)
+    assert day.hourly_kwh[18:] == pytest.approx([1.5] * 6)
+
+
+def test_partly_recorded_day_only_gets_the_rest() -> None:
+    refs = [_ref(2, _FLAT, 6.0)]
+    (day,) = estimate_gap_days(
+        [GapTarget(_GAP_DAY, 6.0, known_hours=12, known_kwh=4.0)], refs, is_total=False
+    )
+    assert day.hourly_kwh[0] == 4.0  # existing hours, not rewritten
+    assert day.hourly_kwh[1:12] == [0.0] * 11
+    assert day.hourly_kwh[12:] == pytest.approx([2.0 / 12] * 12, abs=1e-4)
+    # Already more than the day's share: nothing left to spread.
+    (over,) = estimate_gap_days(
+        [GapTarget(_GAP_DAY, 3.0, known_hours=12, known_kwh=4.0)], refs, is_total=False
+    )
+    assert over.hourly_kwh[12:] == [0.0] * 12
+
+
+def test_unit_off_on_equivalent_days_gives_zero() -> None:
+    refs = [_ref(2, [0.0] * 24, 4.0), _ref(3, _FLAT, 6.0)]
+    (day,) = estimate_gap_days([GapTarget(_GAP_DAY, 5.0)], refs, is_total=False)
+    assert sum(day.hourly_kwh) == 0.0

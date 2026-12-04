@@ -6,6 +6,7 @@ Runs on both CI harnesses (Home Assistant 2026.11 floor and latest).
 from __future__ import annotations
 
 from datetime import timedelta
+from itertools import pairwise
 
 import pytest
 
@@ -414,3 +415,120 @@ async def test_options_hide_history_correction_once_switched(
     # Submitting the shorter form keeps the hidden values.
     assert entry.options["auto_history_sync"] is True
     assert entry.options["history_hours_to_correct"] == 5
+
+
+@pytest.mark.asyncio
+async def test_missed_days_estimated_from_daily_totals(recorder_mock, hass) -> None:
+    """HA down from day-3 14:00 to today: the gap is filled before the window."""
+    from homeassistant.components.recorder.statistics import (
+        async_add_external_statistics,
+    )
+
+    from custom_components.daikin_local.external_statistics import (
+        DaikinGapFill,
+        _metadata,
+    )
+
+    await hass.config.async_set_time_zone("UTC")
+    today = dt_util.start_of_local_day()
+    yesterday, d2, d3 = (today - timedelta(days=n) for n in (1, 2, 3))
+    stat = "daikin_local:a0b1c2d3e4f5_total"
+
+    # 29 complete days of 0.5 kWh per hour, then day-3 until 13:00.
+    history, running, hour = [], 0.0, d3 - timedelta(days=29)
+    while hour <= d3 + timedelta(hours=13):
+        running += 0.5
+        history.append(StatisticData(start=dt_util.as_utc(hour), sum=running))
+        hour += timedelta(hours=1)
+    async_add_external_statistics(hass, _metadata(stat, "Salon total"), history)
+    await async_wait_recording_done(hass)
+
+    await DaikinStatisticsWriter(hass).async_write(
+        [
+            DaikinSeries(
+                statistic_id=stat,
+                name="Salon total",
+                days=[DaikinDay(yesterday, [1.0] * 24), DaikinDay(today, [1.0] * 24)],
+                gap_fill=DaikinGapFill({d3.date(): 15.0, d2.date(): 24.0}, stat),
+            )
+        ],
+        now_utc=dt_util.as_utc(today + timedelta(hours=2)),
+    )
+    await async_wait_recording_done(hass)
+
+    rows = dict(
+        await _hour_rows(
+            hass,
+            stat,
+            dt_util.as_utc(d3 - timedelta(hours=1)),
+            dt_util.as_utc(today + timedelta(days=1)),
+        )
+    )
+    starts = sorted(rows)
+    hours = {
+        start: round(rows[start] - rows[prev], 3)
+        for prev, start in pairwise(starts)
+    }
+
+    def day_hours(day):
+        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(24)]
+
+    # Day-3: 14 recorded hours kept, the other 8 kWh spread like equivalent days.
+    assert day_hours(d3) == [0.5] * 14 + [0.8] * 10
+    assert day_hours(d2) == [1.0] * 24  # Daikin total for that day: 24 kWh
+    assert day_hours(yesterday) == [1.0] * 24  # window continues the level
+    assert len(rows) == 1 + 24 * 3 + 3
+
+
+@pytest.mark.asyncio
+async def test_group_total_written_by_the_carrier_only(hass) -> None:
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from custom_components.daikin_local.const import (
+        CONF_ENERGY_GROUP_ID,
+        CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER,
+        DOMAIN,
+    )
+    from custom_components.daikin_local.external_statistics import (
+        async_group_total_plan,
+    )
+
+    def add(mac, **options):
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=mac, options=options)
+        entry.add_to_hass(hass)
+        return entry
+
+    salon = add("70:66:55:73:26:9a", **{CONF_ENERGY_GROUP_ID: "clim"})
+    chambre = add("70:66:55:73:2b:d4", **{CONF_ENERGY_GROUP_ID: "clim"})
+    alone = add("00:11:22:33:44:55")
+    salon_total = "daikin_local:70665573269a_total"
+    chambre_total = "daikin_local:706655732bd4_total"
+
+    # Nobody carries the group total: everyone writes its own.
+    assert await async_group_total_plan(hass, salon, salon.unique_id) == (
+        True,
+        salon_total,
+    )
+    hass.config_entries.async_update_entry(
+        chambre,
+        options={
+            CONF_ENERGY_GROUP_ID: "clim",
+            CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER: True,
+        },
+    )
+    assert await async_group_total_plan(hass, chambre, chambre.unique_id) == (
+        True,
+        chambre_total,
+    )
+    assert await async_group_total_plan(hass, salon, salon.unique_id) == (
+        False,
+        chambre_total,
+    )
+    assert (await async_group_total_plan(hass, alone, alone.unique_id))[0] is True
+
+    # A total the Energy dashboard uses keeps being written.
+    await _use_in_dashboard(hass, salon_total)
+    assert await async_group_total_plan(hass, salon, salon.unique_id) == (
+        True,
+        salon_total,
+    )
