@@ -38,13 +38,14 @@
           "energy_group_total_history_master": "Maître pour la correction du total (groupe énergie)",
           "poll_interval_state_sec": "Intervalle de polling (état) (secondes)",
           "poll_interval_energy_sec": "Intervalle de polling (énergie) (secondes)",
+          "daikin_hourly_statistics": "Statistiques horaires Daikin pour le tableau Énergie (recommandé)",
           "auto_history_sync": "Synchronisation automatique horaire des stats d'énergie (recorder)",
           "insert_missing": "Autoriser l'insertion des créneaux horaires manquants (stats)",
           "history_skip_extra_hours": "Heures supplémentaires à ignorer (l'heure en cours est toujours ignorée)",
           "history_hours_to_correct": "Nombre d'heures précédentes à corriger",
           "history_auto_sync_grace_minutes": "Minutes d'attente après chaque heure pleine avant la synchro auto (heure locale)"
         },
-        "description": "Le délai de connexion et l'intervalle de mise à jour peuvent remplacer les valeurs définies à l'ajout. Pour les BRP069 avec énergie, la planification utilise les intervalles état et énergie plutôt qu'un seul intervalle global. La synchro auto d'historique s'exécute après les rafraîchissements énergie : correction LTS au plus une fois par heure locale (nouvelle tentative au prochain rafraîchissement énergie si échec). « Délai après l'heure » : ne pas corriger pendant les premières minutes de chaque heure (laisse le temps à Daikin ou au recorder après le passage à l'heure). « Insertion manquants » : autoriser la création de lignes pour les heures sans donnée (rare conflit avec le recorder ; les services peuvent surcharger).",
+        "description": "Le délai de connexion et l'intervalle de mise à jour peuvent remplacer les valeurs définies à l'ajout. Pour les BRP069 avec énergie, la planification utilise les intervalles état et énergie plutôt qu'un seul intervalle global. La synchro auto d'historique s'exécute après les rafraîchissements énergie : correction LTS au plus une fois par heure locale (nouvelle tentative au prochain rafraîchissement énergie si échec). « Délai après l'heure » : ne pas corriger pendant les premières minutes de chaque heure (laisse le temps à Daikin ou au recorder après le passage à l'heure). « Insertion manquants » : autoriser la création de lignes pour les heures sans donnée (rare conflit avec le recorder ; les services peuvent surcharger). Statistiques horaires Daikin : l'intégration écrit les données horaires de l'unité dans des statistiques daikin_local:MAC_TYPE (énergie, froid, chaud, total), initialisées avec l'historique des capteurs ; faites-y pointer le tableau Énergie (service daikin_local.switch_energy_dashboard) et la synchro auto d'historique devient inutile.",
         "title": "Options Daikin"
       }
     }
@@ -59,6 +60,7 @@
           "energy_group_total_history_master": "Maître pour la correction du total (groupe énergie)",
           "poll_interval_state_sec": "Intervalle de polling (état) (secondes)",
           "poll_interval_energy_sec": "Intervalle de polling (énergie) (secondes)",
+          "daikin_hourly_statistics": "Statistiques horaires Daikin pour le tableau Énergie (recommandé)",
           "auto_history_sync": "Synchronisation automatique horaire des stats d'énergie (recorder)",
           "insert_missing": "Autoriser l'insertion des créneaux horaires manquants (stats)",
           "history_skip_extra_hours": "Heures supplémentaires à ignorer (l'heure en cours est toujours ignorée)",
@@ -160,6 +162,20 @@
         "dry_comfort_offset": {
           "name": "Décalage confort mode sec (°C)",
           "description": "Décalage de confort en mode sec, en degrés Celsius (-3,0 à 0,0, pas de 0,5)."
+        }
+      }
+    },
+    "switch_energy_dashboard": {
+      "name": "Basculer le tableau Énergie sur les statistiques horaires Daikin",
+      "description": "Remplace les capteurs d'énergie Daikin du tableau Énergie (appareils individuels) par les statistiques horaires Daikin (daikin_local:...), en gardant leurs noms d'affichage. L'historique est conservé : chaque série a été initialisée avec celui de son capteur. Utilisez « Revenir » pour rebasculer.",
+      "fields": {
+        "revert": {
+          "name": "Revenir",
+          "description": "Rebascule le tableau Énergie des statistiques horaires Daikin vers les capteurs."
+        },
+        "dry_run": {
+          "name": "Simulation",
+          "description": "Indique seulement ce qui changerait (voir la réponse du service), sans rien enregistrer."
         }
       }
     }
@@ -299,6 +315,17 @@
     "device_unreachable": {
       "title": "{name} est injoignable",
       "description": "Home Assistant n'arrive plus à joindre l'unité Daikin **{name}** à l'adresse `{host}` depuis plus de 30 minutes. Ses entités restent indisponibles tant qu'elle ne répond pas.\n\nVérifiez que l'unité et son adaptateur Wi-Fi sont alimentés et connectés à votre réseau. Si son adresse IP a changé, ouvrez l'intégration Daikin Local et choisissez **Reconfigurer** pour saisir la nouvelle adresse.\n\nCe problème disparaît de lui-même dès que l'unité répond."
+    },
+    "switch_energy_dashboard": {
+      "title": "Basculer le tableau Énergie sur les statistiques horaires Daikin",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Basculer le tableau Énergie sur les statistiques horaires Daikin",
+            "description": "{count} capteur(s) d'énergie Daikin du tableau Énergie (appareils individuels) peuvent être remplacés par les statistiques horaires Daikin : chaque heure contient alors exactement ce que l'unité indique pour elle, sans pic au passage de l'heure ni correction après coup.\n\nLeur historique est conservé (il a été copié depuis les capteurs) et ils gardent leur nom d'affichage. Vous pouvez revenir en arrière à tout moment avec l'action `daikin_local.switch_energy_dashboard` et `revert: true`.\n\nSélectionnez **Valider** pour basculer."
+          }
+        }
+      }
     }
   },
   "exceptions": {

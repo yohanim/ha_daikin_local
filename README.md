@@ -12,7 +12,8 @@ A custom integration for Home Assistant to locally control Daikin air conditione
 - **Zone Management**: Full support for ducted systems with individual zone control (On/Off and temperature if supported).
 - **Energy Management**: 
   - **Segmented tracking**: Heat / cool / total energy sensors per unit with `state_class=total_increasing` where applicable (Home Assistant does not allow `last_reset` on `total_increasing`; daily resets are reflected as counter drops in the state).
-  - **Optional auto history sync** (off by default): reuses Daikin hourly data to correct recent long-term statistics **once per local hour**, integrated into the normal polling loop.
+  - **Daikin hourly statistics** (on by default, recommended for the Energy dashboard): one hourly series per unit and counter, written straight from the unit's own hourly data. No spikes at the top of the hour, no later correction. Switching the Energy dashboard to them is one click in **Settings → Repairs** (see [Energy dashboard: Daikin hourly statistics](#energy-dashboard-daikin-hourly-statistics)).
+  - **Optional auto history sync** (off by default, for the sensors' own statistics): reuses Daikin hourly data to correct recent long-term statistics **once per local hour**, integrated into the normal polling loop.
   - **Manual correction**: Services `daikin_local.sync_history` and `daikin_local.sync_total_history` to backfill or fix delayed Daikin data on demand.
 - **Diagnostics**:
   - Per-device **daily error counters** for pydaikin communication (disabled by default in the entity registry): `pydaikin_daily_poll_errors`, plus BRP069 per-domain counters `pydaikin_daily_state_poll_errors` and `pydaikin_daily_energy_poll_errors` (each failed `update_status` is counted on the **domain that was actually in flight**, including the first call in a state+energy tick).
@@ -98,11 +99,49 @@ In practice: expect **two separate device entries** in Home Assistant for the sa
 The `total_power` sensor (kW) is an **estimated** value derived by pydaikin from the slope of total energy counters. On some systems this estimate can be noisy when totals are inconsistent, so it is **disabled by default**. When enabled, it is updated on **energy-domain refreshes** (BRP069) to avoid excessive calculations and log spam.
 
 ### What gets written to the recorder
-Statistics import uses Home Assistant’s supported API (`async_import_statistics`) and **only targets entity IDs** belonging to this integration’s energy sensors (resolved via the entity registry). It does **not** iterate your whole system and cannot intentionally delete other integrations’ entities.
+Statistics import uses Home Assistant’s supported APIs: `async_add_external_statistics` for the Daikin hourly statistics (ids `daikin_local:…`, owned by this integration), and `async_import_statistics` for history corrections, which **only target entity IDs** belonging to this integration’s energy sensors (resolved via the entity registry). It does **not** iterate your whole system and cannot intentionally delete other integrations’ entities.
 
 If you observe **missing long-term statistics for unrelated devices**, that usually points to a **recorder / database issue** (purge, disk space, restore, or Core update), not to a selective “delete all but Daikin”. **Keep regular backups** of Home Assistant (and the recorder DB) before bulk history corrections.
 
-### History synchronization (recommended workflow)
+### Energy dashboard: Daikin hourly statistics
+
+**Why.** Home Assistant normally builds an energy sensor's hourly statistics from the sensor's state, every 5 minutes. A Daikin unit reports its consumption in hourly buckets, and the integration only sees the end of an hour at the next poll, so Home Assistant books part of each hour on the next one. Correcting those statistics afterwards (the *history synchronization* below) works, but Home Assistant keeps compiling new hours from its own chain, which is what produced the big spike, and the matching "untracked consumption" dip, at the top of the hour.
+
+The Daikin hourly statistics avoid that entirely. For each unit, the integration owns one hourly series per counter and rewrites the last 48 hours from the unit's own buckets (yesterday + today) on every energy refresh. Each hour holds exactly what the unit reports for it. The current hour fills in as the day goes.
+
+| Series (statistic id) | Content | Seeded from sensor |
+|---|---|---|
+| `daikin_local:<mac>_energy` | cooling + heating | energy consumption |
+| `daikin_local:<mac>_cool` | cooling | cool energy consumption |
+| `daikin_local:<mac>_heat` | heating | heat energy consumption |
+| `daikin_local:<mac>_total` | the unit's daily total (`get_week_power`), spread over the hours like the cooling + heating buckets (of the whole energy group when `energy_group_id` is set); evenly when the unit only drew standby power | compressor/total energy consumption |
+
+They are named after the device, e.g. *Salon Daikin energy*. The first time a series is written, it gets a copy of its sensor's whole hourly history (everything before yesterday), so it has no gap and switching the Energy dashboard to it keeps all past days. The sensors and their own statistics are not touched.
+
+The option **Daikin hourly statistics for the Energy dashboard** (on by default) controls this, per device.
+
+#### Switching the Energy dashboard (step by step)
+
+1. **Update and restart.** The series are created on the first energy refresh, within a few minutes. To check, open **Developer tools → Statistics** and search for `daikin_local:`. One line per series should be listed.
+2. **Optional: clean the old history first.** The copied history is what the sensors recorded, including past spikes (for example a +39 kWh hour followed by a big negative hour). To fix one, open **Developer tools → Statistics**, find the *Daikin* series, select the adjust icon, pick the hour and enter the correct value. Hours from yesterday on are always rewritten from the unit, so only older hours need this.
+3. **Switch.** Use one of these three methods:
+   - **Settings → Repairs**: *Switch the Energy dashboard to Daikin hourly statistics* appears while the Energy dashboard still uses Daikin sensors. Select it, then **Submit**.
+   - **Action**: run `daikin_local.switch_energy_dashboard` from **Developer tools → Actions**. With `dry_run: true` it only shows what would change, in the action response.
+   - **By hand**: in **Settings → Dashboards → Energy → Individual devices**, edit each Daikin device and pick the *… Daikin energy* statistic instead of the sensor.
+
+   The automatic methods replace each Daikin sensor by its series in **individual devices** only, keep the order, the display name (the sensor's name) and the "included in" relationships, and do not duplicate a device already listed. A Daikin sensor used as a *grid* source, in another dashboard or in an automation is left as is.
+4. **Check** the Energy dashboard for today. Hours from yesterday on come from the unit, and there is no spike at the top of the hour.
+5. **Then**: the hourly auto history sync (option) and the `sync_history` / `sync_total_history` actions only correct the sensors' own statistics. Turn the auto sync off unless you still use the sensors' statistics elsewhere.
+
+**Going back.** Run `daikin_local.switch_energy_dashboard` with `revert: true`, or pick the sensors again by hand. Nothing is lost: the sensors kept recording.
+
+**Good to know**
+- **Hourly granularity.** The series have no 5-minute statistics, which is fine for the Energy dashboard. Live power and short-term graphs keep using the sensors.
+- **Home Assistant down for more than about two days.** The unit only keeps yesterday and today, so hours older than that cannot be recovered. They stay empty in the series.
+- **Around midnight.** Nothing is written from 23:50 to 00:10. On a new day, nothing is written until the unit has actually moved on to its own new day (at the latest 01:00). This keeps a few minutes of clock difference from putting a day's data on the wrong date.
+- **Disk use.** Each series holds one row per hour, like its sensor (about 1 MB per series and year of history).
+
+### History synchronization of the sensors' statistics
 
 There are **two complementary ways** to correct history:
 
@@ -119,6 +158,10 @@ There are **two complementary ways** to correct history:
      - `history_skip_extra_hours` → additional most recent hours to skip (current hour is always skipped).
      - `history_hours_to_correct` → number of hours to correct immediately before the skipped range.
    - If a run fails (recorder not ready, transient errors), the integration broadens the window by one extra hour on the next attempt and retries on the next **energy** refresh.
+   - If the most recent hour to correct has not been compiled by the recorder yet (just after the top of the hour), the sync retries on each energy refresh during the first half of the hour.
+   - With `history_skip_extra_hours: 0`, the hour that just ended gets Daikin's own value a few minutes after the top of the hour (the end-of-hour consumption Home Assistant only sees at the next poll goes back to the hour it belongs to). The `history_hours_to_correct` window then picks up any bucket Daikin finalizes late.
+
+How corrections stay continuous: Home Assistant compiles each new hour from its own 5-minute statistics, which imported hourly rows never update. Each correction therefore continues the level of the history before it (`sum - state` of the daily counter, which polling lag does not change). When the recorder's own level differs at the end of the corrected hours (a spurious reset, a different counter source), every later hourly and 5-minute row is shifted by that gap, so the next compiled hour continues from the corrected value instead of showing the whole gap as one huge hour. Hours already corrected are never touched by that shift, and in normal operation the shift is zero. The daily energy counters also ignore drops that are not a real day rollover (an empty or truncated answer from the adapter), which Home Assistant would otherwise treat as a reset and count the day twice.
 
 Polling interval is set when adding the device, under **Reconfigure**, or in **Options** — Options override the value stored at setup when set.
 

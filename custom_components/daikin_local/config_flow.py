@@ -31,6 +31,7 @@ from .compat import DaikinUnsupportedError, is_unsupported
 from .const import (
     CONF_AUTO_HISTORY_SYNC,
     CONF_CONNECTION_TIMEOUT,
+    CONF_DAIKIN_HOURLY_STATISTICS,
     CONF_ENERGY_GROUP_ID,
     CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER,
     CONF_HISTORY_AUTO_SYNC_GRACE_MINUTES,
@@ -324,6 +325,9 @@ class OptionsFlowHandler(OptionsFlow):
             CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER: self.config_entry.options.get(
                 CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False
             ),
+            CONF_DAIKIN_HOURLY_STATISTICS: self.config_entry.options.get(
+                CONF_DAIKIN_HOURLY_STATISTICS, True
+            ),
             CONF_AUTO_HISTORY_SYNC: self.config_entry.options.get(
                 CONF_AUTO_HISTORY_SYNC, False
             ),
@@ -394,6 +398,9 @@ class OptionsFlowHandler(OptionsFlow):
 
         schema_dict.update(
             {
+                vol.Optional(
+                    CONF_DAIKIN_HOURLY_STATISTICS, default=True
+                ): cv.boolean,
                 vol.Optional(CONF_AUTO_HISTORY_SYNC, default=False): cv.boolean,
                 vol.Optional(CONF_INSERT_MISSING, default=False): cv.boolean,
                 vol.Optional(

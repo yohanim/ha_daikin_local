@@ -74,6 +74,9 @@ def _make_brp069_coordinator(
     coordinator._failing_since = None
     coordinator._unreachable_issue_active = False
     coordinator._last_power = 0
+    coordinator._daily_counters = {}
+    coordinator._daily_counters_date = None
+    coordinator._daikin_stats = None
     coordinator._total_power_enabled_cached = False
     coordinator._total_power_enabled_checked_mono = _NOW_MONO
     coordinator._last_state_domain_response_sec = None

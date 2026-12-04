@@ -157,3 +157,22 @@ set_brp084_options:
           max: 0.0
           step: 0.5
           mode: box
+
+switch_energy_dashboard:
+  name: Switch Energy dashboard to Daikin hourly statistics
+  description: "Replaces the Daikin energy sensors in the Energy dashboard (individual devices) by the Daikin hourly statistics (daikin_local:...), keeping their display names. History is kept: each series was seeded from its sensor. Use revert to switch back."
+  fields:
+    revert:
+      name: Revert
+      description: Switch the Energy dashboard back from the Daikin hourly statistics to the sensors.
+      required: false
+      default: false
+      selector:
+        boolean:
+    dry_run:
+      name: Dry run
+      description: Only report what would change (see the service response), without saving.
+      required: false
+      default: false
+      selector:
+        boolean:

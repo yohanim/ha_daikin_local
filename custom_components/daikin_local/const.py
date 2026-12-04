@@ -47,6 +47,9 @@ CONF_POLL_INTERVAL_SEC = "poll_interval_sec"
 CONF_AUTO_HISTORY_SYNC = "auto_history_sync"
 # When True, history sync may INSERT missing hourly LTS rows (can conflict with recorder).
 CONF_INSERT_MISSING = "insert_missing"
+# When True (default), write Daikin's hourly data as the integration's own hourly
+# statistics ``daikin_local:<mac>_<kind>`` (for the Energy dashboard).
+CONF_DAIKIN_HOURLY_STATISTICS = "daikin_hourly_statistics"
 
 # BRP069 polling split:
 # - state domain: temperatures/humidity/mode, etc. (sensor/control endpoints)

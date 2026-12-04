@@ -7,7 +7,12 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
@@ -21,6 +26,7 @@ from .const import (
     DOMAIN,
 )
 from .entity import async_execute_daikin_command
+from .external_statistics import async_switch_energy_dashboard
 from .pure import (
     ATTR_DAYS_AGO,
     ATTR_ENTITY_ID,
@@ -46,6 +52,16 @@ SET_DEMAND_CONTROL_SCHEMA = vol.Schema(
         vol.Optional(ATTR_EN_DEMAND): cv.boolean,
         vol.Optional(ATTR_MAX_POW): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional(ATTR_MODE): vol.All(vol.Coerce(int), vol.Range(min=0, max=2)),
+    }
+)
+
+SERVICE_SWITCH_ENERGY_DASHBOARD = "switch_energy_dashboard"
+ATTR_REVERT = "revert"
+ATTR_DRY_RUN = "dry_run"
+SWITCH_ENERGY_DASHBOARD_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_REVERT, default=False): cv.boolean,
+        vol.Optional(ATTR_DRY_RUN, default=False): cv.boolean,
     }
 )
 
@@ -250,6 +266,22 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         SERVICE_SET_DEMAND_CONTROL,
         async_set_demand_control,
         schema=SET_DEMAND_CONTROL_SCHEMA,
+    )
+
+    async def async_switch_dashboard(call: ServiceCall) -> ServiceResponse:
+        """Point the Energy dashboard at the Daikin hourly series (or back)."""
+        result = await async_switch_energy_dashboard(
+            hass, revert=call.data[ATTR_REVERT], dry_run=call.data[ATTR_DRY_RUN]
+        )
+        _LOGGER.info("[service] %s: %s", SERVICE_SWITCH_ENERGY_DASHBOARD, result)
+        return result
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SWITCH_ENERGY_DASHBOARD,
+        async_switch_dashboard,
+        schema=SWITCH_ENERGY_DASHBOARD_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
     )
 
     async def _apply_brp084_options(

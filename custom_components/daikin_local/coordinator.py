@@ -28,18 +28,31 @@ from .const import (
     ATTR_TOTAL_POWER,
     COMMAND_TIMEOUT_FACTOR,
     CONF_AUTO_HISTORY_SYNC,
+    CONF_DAIKIN_HOURLY_STATISTICS,
     CONF_ENERGY_GROUP_ID,
     CONF_INSERT_MISSING,
     DOMAIN,
 )
+from .external_statistics import (
+    DaikinStatisticsWriter,
+    async_update_switch_issue,
+    build_daikin_series,
+    recorder_ready,
+)
 from .issues import async_create_unreachable_issue, async_delete_unreachable_issue
 from .pure import (
+    DaikinDayGuard,
+    HourlyEnergySegment,
+    StoredLtsRow,
     brp069_poll_failure_log_domain,
     connection_timeout_sec,
     coordinator_poll_interval_sec,
     domain_poll_intervals_sec,
     history_auto_sync_deferred_by_grace,
+    lts_rechain_adjustment,
     lts_row_start_to_datetime_non_str,
+    monotonic_daily_energy,
+    plan_hourly_lts_rewrite,
     poll_error_translation_error,
     poll_failure_cooldown_seconds,
     should_serve_cached_poll_data,
@@ -61,6 +74,10 @@ try:
     from homeassistant.helpers.update_coordinator import UpdateFailedUnreachable
 except ImportError:  # HA 2026.11
     UpdateFailedUnreachable = UpdateFailed
+
+# Auto history sync keeps retrying (on energy refreshes) until this minute of
+# the hour when the most recent hour to correct is not compiled yet.
+AUTO_HISTORY_PENDING_RETRY_MINUTES = 30
 
 ERROR_STATS_STORAGE_VERSION = 1
 ERROR_STATS_STORAGE_KEY = f"{DOMAIN}.daily_poll_error_stats"
@@ -237,6 +254,12 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         )
         self.device = device
         self._last_total_energy_today = 0
+        # Last daily energy counters exposed (see ``_daily_counter``).
+        self._daily_counters: dict[str, float | None] = {}
+        self._daily_counters_date: date | None = None
+        # Daikin hourly statistics (``daikin_local:<mac>_<kind>``).
+        self._daikin_stats: DaikinStatisticsWriter | None = DaikinStatisticsWriter(hass)
+        self._daikin_day_guard = DaikinDayGuard()
         self._integrated_total_energy = 0
         self._last_update_time = None
         self._last_power = 0
@@ -474,7 +497,7 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
             return
 
         try:
-            await self.async_sync_history(
+            complete = await self.async_sync_history(
                 days_ago=0,
                 insert_missing=None,
             )
@@ -489,6 +512,12 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                 self.name,
                 err,
             )
+            return
+
+        if not complete and now_local.minute < AUTO_HISTORY_PENDING_RETRY_MINUTES:
+            # The hour that just ended is not compiled by the recorder yet: retry
+            # on the next energy refresh so it gets Daikin's value within minutes
+            # instead of an hour later.
             return
 
         # Mark this local hour as successfully synced.
@@ -637,18 +666,29 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
             else (self._last_power or 0)
         )
 
-        # Use property for smoothing if available, fallback to history sum
-        real_total_energy_today = (
-            getattr(self.device, "today_total_energy_consumption", 0) or 0
+        # Daily counters straight from Daikin's own data (no power integration,
+        # so they stay consistent with the hourly arrays used for history), and
+        # never dropping outside a real day rollover (see monotonic_daily_energy).
+        today_cool = self._daily_counter(
+            "cool",
+            self._daikin_key_sum_kwh("curr_day_cool"),
+            self._daikin_key_sum_kwh("prev_1day_cool"),
         )
-        # Calculate base energy from history arrays for cool/heat
-        today_cool = self._get_sum_from_daikin_key("curr_day_cool")
-        today_heat = self._get_sum_from_daikin_key("curr_day_heat")
+        today_heat = self._daily_counter(
+            "heat",
+            self._daikin_key_sum_kwh("curr_day_heat"),
+            self._daikin_key_sum_kwh("prev_1day_heat"),
+        )
+        today_energy = self._daily_counter(
+            "energy", self._cool_plus_heat("curr_day"), self._cool_plus_heat("prev_1day")
+        )
+        real_total_energy_today = self._daily_counter(
+            "total",
+            self._device_energy("total", "today"),
+            self._device_energy("total", "yesterday", invalidate=False),
+        )
 
-        # Option: exactness over smoothing.
-        # `total_energy_today` is derived from Daikin's own counter, so to
-        # keep consistent distribution vs. cool/heat sensors we don't
-        # integrate power between polls here.
+        self._daily_counters_date = dt_util.as_local(now).date()
         self._integrated_total_energy = 0.0
         self._last_total_energy_today = real_total_energy_today
 
@@ -658,15 +698,20 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         data = DaikinData(
             appliance=self.device,
             calculated_total_energy_today=real_total_energy_today,
-            today_energy=real_total_energy_today,
+            today_energy=today_energy,
             today_cool_energy=today_cool,
             today_heat_energy=today_heat,
         )
-        # Auto history sync belongs to the energy domain: only attempt it after an
-        # energy refresh, otherwise we'd retry with stale energy arrays.
-        should_auto_sync = auto_enabled and (
+        # Statistics belong to the energy domain: only write them after an energy
+        # refresh, otherwise we'd work with stale energy arrays.
+        energy_refreshed = (
             not isinstance(self.device, DaikinBRP069) or brp069_energy_attempted
         )
+        if energy_refreshed and self.config_entry.options.get(
+            CONF_DAIKIN_HOURLY_STATISTICS, True
+        ):
+            await self._async_write_daikin_statistics(now)
+        should_auto_sync = auto_enabled and energy_refreshed
         if should_auto_sync:
             now_local = dt_util.as_local(now)
             slot = (now_local.year, now_local.month, now_local.day, now_local.hour)
@@ -675,6 +720,39 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                 self._auto_history_synced_ok = False
             await self._async_maybe_auto_history_sync(now_local)
         return data
+
+    async def _async_write_daikin_statistics(self, now: datetime) -> None:
+        """Write Daikin's hourly data as this adapter's own hourly statistics.
+
+        Never fails the coordinator update (sensor data is already refreshed).
+        """
+        if self._daikin_stats is None or not recorder_ready(self.hass):
+            return
+        if not getattr(self.device, "support_energy_consumption", False):
+            return
+        now_local = dt_util.as_local(now)
+        try:
+            series = build_daikin_series(
+                self.hass,
+                self.config_entry,
+                self.device,
+                self._daikin_day_guard,
+                now_local,
+            )
+            if not series:
+                return
+            await self._daikin_stats.async_write(series, now_utc=now)
+            await async_update_switch_issue(self.hass)
+        except Exception as err:  # noqa: BLE001
+            # Broad on purpose: recorder or data issues must not break polling.
+            _LOGGER.warning(
+                "[energy/statistics] Writing Daikin hourly statistics failed for %s: %s "
+                "(will retry on the next energy refresh)",
+                self.name,
+                err,
+            )
+            return
+        self._daikin_day_guard.mark_written(now_local)
 
     def _mark_poll_success(self) -> None:
         """Reset cooldown / failure state and clear the unreachable repair issue."""
@@ -769,11 +847,61 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
 
         raise _update_failed_for_poll_error(err) from err
 
-    def _get_sum_from_daikin_key(self, daikin_key: str) -> float:
-        """Calculate sum from a Daikin historical data key."""
-        raw_data = self.device.values.get(daikin_key, [])
-        data = parse_daikin_list(raw_data)
-        return calculate_energy_sum(data)
+    def _daikin_key_sum_kwh(self, daikin_key: str) -> float | None:
+        """Sum (kWh) of a Daikin hourly series, or None if missing / unparsable."""
+        data = parse_daikin_list(self.device.values.get(daikin_key, []))
+        return calculate_energy_sum(data) if data else None
+
+    def _cool_plus_heat(self, prefix: str) -> float | None:
+        """Cool + heat of one day (``curr_day`` / ``prev_1day``), None if both missing."""
+        cool = self._daikin_key_sum_kwh(f"{prefix}_cool")
+        heat = self._daikin_key_sum_kwh(f"{prefix}_heat")
+        if cool is None and heat is None:
+            return None
+        return (cool or 0.0) + (heat or 0.0)
+
+    def _device_energy(
+        self, mode: str, time_: str, *, invalidate: bool = True
+    ) -> float | None:
+        """pydaikin energy counter (``invalidate`` makes pydaikin refetch it next poll)."""
+        try:
+            return self.device.energy_consumption(
+                mode=mode, time=time_, invalidate=invalidate
+            )
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def _daily_counter(
+        self, key: str, current: float | None, current_yesterday: float | None
+    ) -> float:
+        """Today's counter for a ``total_increasing`` sensor, without spurious drops.
+
+        A drop outside a real day rollover (empty / truncated answer) would make
+        HA count the whole day twice; the last good value is kept instead.
+        """
+        previous = self._daily_counters.get(key)
+        previous_yesterday = self._daily_counters.get(f"{key}_yesterday")
+        today = dt_util.as_local(dt_util.utcnow()).date()
+        value = monotonic_daily_energy(
+            previous,
+            previous_yesterday,
+            current,
+            current_yesterday,
+            local_day_changed=self._daily_counters_date not in (None, today),
+        )
+        if current_yesterday is not None:
+            self._daily_counters[f"{key}_yesterday"] = current_yesterday
+        if previous is not None and current is not None and value != current:
+            _LOGGER.debug(
+                "[energy] %s: ignoring drop of %s counter %.2f -> %.2f kWh "
+                "(no day rollover)",
+                self.name,
+                key,
+                previous,
+                current,
+            )
+        self._daily_counters[key] = value
+        return value if value is not None else 0.0
 
     def _history_sync_window(
         self,
@@ -831,8 +959,11 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         insert_missing: bool | None = None,
         history_skip_extra_hours: int | None = None,
         history_hours_to_correct: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Sync energy history with Daikin historical data.
+
+        Returns False when the most recent hour to correct has not been compiled
+        by the recorder yet (worth retrying on the next energy refresh).
 
         Only sensors owned by this config entry are ever passed to the recorder.
         Optional ``target_entity_id`` limits the run to a single sensor entity
@@ -856,7 +987,7 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                     "Recorder statistics injection unavailable; energy history sync is disabled"
                 )
                 self.hass.data[key] = True
-            return
+            return True
 
         _LOGGER.info(
             "[energy/history] Syncing energy history for %s (days_ago=%s)",
@@ -880,12 +1011,12 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                     hours_to_correct,
                     self._history_backfill_extra_hour,
                 )
-                return
+                return True
 
             did_import_any = False
+            latest_pending = False
+            segments_by_entity: dict[str, list[HourlyEnergySegment]] = {}
 
-            # Import from older to newer days so that rebasing using the
-            # previously existing (or just-injected) `sum` boundary works.
             for target_days_ago in reversed(days_to_sync):
                 # Get historical data arrays
                 if target_days_ago == 0:
@@ -977,19 +1108,22 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                         continue
 
                     _LOGGER.debug("Found entity_id %s for %s", entity_id, key)
-                    did_import_any = (
-                        await self._import_data_to_stats(
-                            entity_id,
-                            data,
-                            base_date,
-                            insert_missing=insert_missing,
-                            target_hours=target_hours,
-                        )
-                        or did_import_any
+                    segments_by_entity.setdefault(entity_id, []).append(
+                        HourlyEnergySegment(base_date, data, set(target_hours))
                     )
+
+            # One plan per entity across both days, so a window spanning
+            # midnight is rewritten (and re-chained) in a single pass.
+            for entity_id, segments in segments_by_entity.items():
+                imported, pending = await self._import_data_to_stats(
+                    entity_id, segments, insert_missing=insert_missing
+                )
+                did_import_any = did_import_any or imported
+                latest_pending = latest_pending or pending
 
             if did_import_any:
                 self._history_backfill_extra_hour = False
+            return not latest_pending
 
     async def async_sync_total_history(
         self,
@@ -999,7 +1133,7 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         insert_missing: bool | None = None,
         history_skip_extra_hours: int | None = None,
         history_hours_to_correct: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Sync *only* the smoothed total/compressor energy history.
 
         This is meant as a targeted correction service for the total sensor.
@@ -1020,7 +1154,7 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                     "Recorder statistics injection unavailable; total energy history sync is disabled"
                 )
                 self.hass.data[key] = True
-            return
+            return True
 
         _LOGGER.info(
             "Syncing total energy history for %s (days_ago=%s) - use with care",
@@ -1044,9 +1178,11 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                     hours_to_correct,
                     self._history_backfill_extra_hour,
                 )
-                return
+                return True
 
             did_import_any = False
+            latest_pending = False
+            segments_by_entity: dict[str, list[HourlyEnergySegment]] = {}
 
             def _aggregate_all_devices_cool_heat(
                 target_days_ago: int,
@@ -1257,35 +1393,46 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                 if target_entity_id and entity_id != target_entity_id:
                     continue
 
-                did_import_any = (
-                    await self._import_data_to_stats(
-                        entity_id,
-                        total_list,
-                        base_date,
-                        insert_missing=insert_missing,
-                        target_hours=target_hours,
-                    )
-                    or did_import_any
+                segments_by_entity.setdefault(entity_id, []).append(
+                    HourlyEnergySegment(base_date, total_list, set(target_hours))
                 )
+
+            for entity_id, segments in segments_by_entity.items():
+                imported, pending = await self._import_data_to_stats(
+                    entity_id, segments, insert_missing=insert_missing
+                )
+                did_import_any = did_import_any or imported
+                latest_pending = latest_pending or pending
 
             if did_import_any:
                 self._history_backfill_extra_hour = False
+            return not latest_pending
 
     async def _import_data_to_stats(
         self,
         entity_id: str,
-        data: list[int],
-        base_date: datetime,
+        segments: list[HourlyEnergySegment],
         *,
         insert_missing: bool = False,
-        target_hours: set[int] | None = None,
-    ) -> bool:
-        """Import a list of hourly energy values into HA statistics.
+    ) -> tuple[bool, bool]:
+        """Rewrite hourly energy statistics from Daikin data, keeping ``sum`` continuous.
 
-        For HA energy/consumption aggregation (`state_class=total_increasing`),
-        each statistic entry must represent the counter value at the end of
-        the hour and include `last_reset` (we assume the counter resets at
-        local midnight for the "today" entities).
+        Returns ``(imported, latest_hour_pending)``; the latter is True when the
+        most recent target hour has no recorder row yet (retry soon).
+
+        For HA energy/consumption aggregation (``state_class=total_increasing``),
+        each row's ``state`` is the counter since ``last_reset`` (local midnight)
+        and ``sum`` is the absolute, monotone counter the Energy dashboard diffs.
+
+        The recorder compiles each new hour from its own 5-minute statistics,
+        which imported hourly rows never update. Each rewritten hour gets
+        Daikin's own bucket (end-of-hour consumption goes back to its hour); the
+        window continues the level (``sum - state``) of the stored row before it,
+        and if the recorder's level at the end of the window differs (spurious
+        resets, different sources), every later hourly *and* 5-minute row is
+        shifted so its chain continues from the rewritten level: no spike on the
+        next compiled hour, and rewritten hours are kept (see
+        :func:`plan_hourly_lts_rewrite`, :func:`lts_rechain_adjustment`).
 
         Imports are refused unless the entity is registered and tied to *this*
         config entry — so a bug or wrong ID cannot target another integration.
@@ -1294,6 +1441,8 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         long-term statistics row are skipped so the recorder's hourly compiler
         does not hit UNIQUE (metadata_id, start_ts) conflicts with our INSERTs.
         """
+        if not segments:
+            return False, False
         ent_reg = er.async_get(self.hass)
         reg_entry = ent_reg.async_get(entity_id)
         if reg_entry is None:
@@ -1301,7 +1450,7 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                 "Statistics import skipped: %s is not in the entity registry",
                 entity_id,
             )
-            return False
+            return False, False
         if reg_entry.config_entry_id != self.config_entry.entry_id:
             _LOGGER.error(
                 "Refusing statistics import for %s: not owned by this device entry "
@@ -1310,78 +1459,70 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
                 self.config_entry.entry_id,
                 reg_entry.config_entry_id,
             )
-            return False
+            return False, False
         if reg_entry.platform != DOMAIN:
             _LOGGER.error(
                 "Refusing statistics import for %s: wrong platform (%s)",
                 entity_id,
                 reg_entry.platform,
             )
-            return False
+            return False, False
 
-        def _hour_index_local_day(row_start: datetime, day_start: datetime) -> int | None:
-            """Hour index 0..23 for row within the local calendar day of day_start."""
-            row_local = dt_util.as_local(row_start)
-            base_local = dt_util.as_local(day_start)
-            if row_local.date() != base_local.date():
-                return None
-            delta = row_local - base_local
-            h = int(delta.total_seconds() // 3600)
-            if 0 <= h < 24:
-                return h
-            return None
+        segments = sorted(segments, key=lambda s: s.day_start)
+        first_day_utc = dt_util.as_utc(segments[0].day_start)
+        last_day_end_utc = dt_util.as_utc(segments[-1].day_start + timedelta(days=1))
+        instance = recorder.get_instance(self.hass)
 
-        # Hours that already have an LTS row (avoid competing INSERTs with recorder).
-        existing_hours: set[int] = set()
-        if statistics_during_period is not None and not insert_missing:
-            day_end = base_date + timedelta(days=1)
-            day_rows = await recorder.get_instance(self.hass).async_add_executor_job(
-                statistics_during_period,
-                self.hass,
-                dt_util.as_utc(base_date),
-                dt_util.as_utc(day_end),
-                {entity_id},
-                "hour",
-                {"energy": UnitOfEnergy.KILO_WATT_HOUR},
-                {"sum"},
-            )
-            if entity_id in day_rows:
-                for row in day_rows[entity_id]:
-                    start = _lts_row_start_to_datetime(row.get("start"))
-                    if start is None:
-                        continue
-                    hi = _hour_index_local_day(start, base_date)
-                    if hi is not None:
-                        existing_hours.add(hi)
-
-        # HA expects `sum` for total_increasing sensors to be monotone across
-        # days (it represents an absolute counter), while `state` can reset.
-        # To do that, we rebase our injected hourly `sum` on the last known
-        # sum right before `base_date`.
-        cumulative_delta = 0.0
-
-        last_sum = 0.0
+        # One read covering the previous 48 h (anchor) and the days to rewrite.
+        existing: dict[datetime, StoredLtsRow] = {}
+        sum_before_first_day: float | None = None
         if statistics_during_period is not None:
-            # Query the last available absolute sum right before base_date.
-            # This is needed so the injected `sum` stays monotone and
-            # HA doesn't detect a "reset" on the day/hour boundary.
-            # Use an end timestamp strictly before `base_date` to avoid
-            # reusing a 00:00 sample from the same day on repeated syncs.
-            end_before_base = base_date - timedelta(microseconds=1)
-            last_stats = await recorder.get_instance(
-                self.hass
-            ).async_add_executor_job(
-                statistics_during_period,
-                self.hass,
-                base_date - timedelta(hours=48),
-                end_before_base,
-                {entity_id},
-                "hour",
-                {"energy": UnitOfEnergy.KILO_WATT_HOUR},
-                {"sum"},
+            for start, stored in await self._async_read_stats(
+                entity_id, first_day_utc - timedelta(hours=48), last_day_end_utc, "hour"
+            ):
+                if start < first_day_utc:
+                    sum_before_first_day = stored.sum
+                else:
+                    existing[start] = stored
+
+        plan = plan_hourly_lts_rewrite(
+            segments,
+            existing=existing,
+            sum_before_first_day=sum_before_first_day,
+            now_utc=dt_util.utcnow(),
+            insert_missing=insert_missing,
+        )
+
+        if not plan.rows:
+            if plan.latest_target_pending:
+                _LOGGER.debug(
+                    "[energy/history] %s: latest hour not compiled by the recorder "
+                    "yet; will retry on the next energy refresh",
+                    entity_id,
+                )
+            elif not insert_missing and plan.skipped_no_row:
+                _LOGGER.warning(
+                    "Statistics import for %s on %s produced no updates (no existing "
+                    "hourly LTS rows for these hours). Wait for the recorder to "
+                    "compile them, then retry; or use service parameter "
+                    "insert_missing=true to insert missing hours (may rarely log "
+                    "duplicate-statistics warnings).",
+                    entity_id,
+                    ", ".join(str(s.day_start.date()) for s in segments),
+                )
+            return False, plan.latest_target_pending
+
+        # The recorder's own level at the end of the last rewritten hour: its
+        # last 5-minute row there (5-minute rows are never touched by imports).
+        last_row = plan.rows[-1]
+        recorder_ref: StoredLtsRow | None = None
+        if statistics_during_period is not None:
+            short_rows = await self._async_read_stats(
+                entity_id, last_row.start, last_row.start + timedelta(hours=1), "5minute"
             )
-            if last_stats.get(entity_id):
-                last_sum = last_stats[entity_id][-1].get("sum") or 0.0
+            if short_rows:
+                recorder_ref = short_rows[-1][1]
+        adjust_by = lts_rechain_adjustment(last_row, recorder_ref)
 
         metadata: StatisticMetaData = {
             "mean_type": StatisticMeanType.NONE,
@@ -1393,68 +1534,81 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
             # For kWh, HA uses EnergyConverter -> UNIT_CLASS="energy".
             "unit_class": "energy",
         }
+        statistics = [
+            StatisticData(
+                start=row.start,
+                state=row.state,
+                sum=row.sum,
+                last_reset=row.last_reset,
+            )
+            for row in plan.rows
+        ]
 
-        statistics = []
-        skipped_no_row = 0
+        _LOGGER.debug(
+            "Importing %s hourly data points for %s (%s .. %s, anchor sum: %s, "
+            "insert_missing=%s, skipped_hours_without_row=%s, rechain=%s)",
+            len(statistics),
+            entity_id,
+            dt_util.as_local(plan.rows[0].start),
+            dt_util.as_local(last_row.start),
+            plan.anchor_sum,
+            insert_missing,
+            plan.skipped_no_row,
+            adjust_by,
+        )
 
-        # Values are typically in 0.1 kWh
-        padded = data[:24] + [0] * max(0, 24 - len(data))
-        for hour, delta_int in enumerate(padded):
-            if hour >= 24:
-                break
-            
-            delta = delta_int / 10.0  # Convert to kWh
-            cumulative_delta += delta
-            cumulative_sum = last_sum + cumulative_delta
-            
-            start_time = base_date + timedelta(hours=hour)
-            start_time_utc = dt_util.as_utc(start_time)
-            
-            if start_time_utc > dt_util.utcnow():
-                break
+        if adjust_by is not None:
+            adjust_from = last_row.start + timedelta(hours=1)
+            # Queued *before* the import: it shifts every row from
+            # ``adjust_from`` on (hourly + 5-minute, including rows the recorder
+            # compiles before the task runs) so the recorder's chain continues
+            # from the rewritten level; the import then overwrites any
+            # rewritten hour in that range with its exact value.
+            log = _LOGGER.info if abs(adjust_by) >= 1 else _LOGGER.debug
+            log(
+                "[energy/history] Re-chaining %s: shifting sums from %s by %+.3f kWh",
+                entity_id,
+                dt_util.as_local(adjust_from),
+                adjust_by,
+            )
+            instance.async_adjust_statistics(
+                entity_id, adjust_from, adjust_by, UnitOfEnergy.KILO_WATT_HOUR
+            )
+        async_import_statistics(self.hass, metadata, statistics)
+        return True, plan.latest_target_pending
 
-            if target_hours is not None and hour not in target_hours:
+    async def _async_read_stats(
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        period: str,
+    ) -> list[tuple[datetime, StoredLtsRow]]:
+        """Read ``sum``/``state`` rows of one statistic, oldest first (UTC starts)."""
+        rows = await recorder.get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            start,
+            end,
+            {entity_id},
+            period,
+            {"energy": UnitOfEnergy.KILO_WATT_HOUR},
+            {"sum", "state"},
+        )
+        result: list[tuple[datetime, StoredLtsRow]] = []
+        for row in rows.get(entity_id, []):
+            row_start = _lts_row_start_to_datetime(row.get("start"))
+            row_sum = row.get("sum")
+            if row_start is None or row_sum is None:
                 continue
-
-            if not insert_missing and hour not in existing_hours:
-                skipped_no_row += 1
-                continue
-
-            statistics.append(
-                StatisticData(
-                    start=start_time_utc,
-                    # For total_increasing sensors:
-                    # - `state` is the counter that may reset at midnight.
-                    # - `sum` is the monotone absolute counter for deltas/change.
-                    state=cumulative_delta,
-                    sum=cumulative_sum,
-                    last_reset=base_date,
+            row_state = row.get("state")
+            result.append(
+                (
+                    dt_util.as_utc(row_start),
+                    StoredLtsRow(
+                        float(row_sum),
+                        float(row_state) if row_state is not None else None,
+                    ),
                 )
             )
-
-        did_import = False
-
-        if statistics:
-            _LOGGER.debug(
-                "Importing %s hourly data points for %s on %s (starting sum: %s, "
-                "insert_missing=%s, skipped_hours_without_row=%s)",
-                len(statistics),
-                entity_id,
-                base_date.date(),
-                last_sum,
-                insert_missing,
-                skipped_no_row,
-            )
-            async_import_statistics(self.hass, metadata, statistics)
-            did_import = True
-        elif not insert_missing and not statistics and skipped_no_row:
-            _LOGGER.warning(
-                "Statistics import for %s on %s produced no updates (no existing "
-                "hourly LTS rows for this day). Wait for the recorder to compile the "
-                "day, then retry; or use service parameter insert_missing=true to "
-                "insert missing hours (may rarely log duplicate-statistics warnings).",
-                entity_id,
-                base_date.date(),
-            )
-
-        return did_import
+        return result

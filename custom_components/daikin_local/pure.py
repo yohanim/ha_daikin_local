@@ -6,6 +6,9 @@ stays single-sourced.
 
 from __future__ import annotations
 
+import math
+import re
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -292,3 +295,436 @@ def build_service_schema(insert_missing_validator: Any) -> vol.Schema:
             vol.Optional(CONF_HISTORY_HOURS_TO_CORRECT): vol.Coerce(int),
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Daily energy counters and hourly long-term statistics (LTS) rewrite planning
+#
+# Home Assistant compiles each hour from its own 5-minute statistics: for a
+# ``total_increasing`` sensor, ``sum - state`` stays constant during a counter
+# cycle (one local day here) and only moves on a reset. That "level" is what
+# must match between the rows we rewrite and the rows the recorder keeps
+# compiling: comparing levels (not raw sums) ignores the normal polling lag
+# (consumption at the end of an hour that HA only sees at the next poll), so
+# the realignment stays ~0 unless something really diverged.
+# ---------------------------------------------------------------------------
+
+# Below this (kWh) a level gap is treated as rounding noise: no adjustment.
+LTS_SUM_ADJUST_EPSILON_KWH = 0.0005
+# A daily counter may lag Daikin's hourly buckets by one poll interval; beyond
+# this gap two states are not the same counter cycle (e.g. around midnight).
+DAILY_STATE_MATCH_MIN_KWH = 1.0
+DAILY_STATE_MATCH_RATIO = 0.25
+# Yesterday's total may differ from the last "today" value seen by this much
+# (0.1 kWh buckets, rounding) and still prove a day rollover.
+DAILY_ROLLOVER_TOLERANCE_KWH = 0.15
+
+
+def monotonic_daily_energy(
+    previous: float | None,
+    previous_yesterday: float | None,
+    current: float | None,
+    current_yesterday: float | None,
+    *,
+    local_day_changed: bool = False,
+) -> float | None:
+    """Daily energy counter that only goes down on a real day rollover.
+
+    HA treats any drop of a ``total_increasing`` sensor by more than 10% as a
+    reset and then counts the whole day again when the value comes back: a
+    single empty or truncated Daikin answer would inflate the recorder's chain
+    by a full day. A drop is accepted only when the device really shifted its
+    days: its "yesterday" value changed (or the local date did) and now holds
+    (at least) the last "today" seen. Missing values keep the last known one.
+    """
+    if current is None:
+        return previous
+    if previous is None or current >= previous:
+        return current
+    if current_yesterday is None:
+        return previous
+    shifted = (
+        local_day_changed
+        or previous_yesterday is None
+        or not math.isclose(current_yesterday, previous_yesterday, abs_tol=1e-6)
+    )
+    if (
+        shifted
+        and current_yesterday + DAILY_ROLLOVER_TOLERANCE_KWH >= previous
+        and daily_states_match(current_yesterday, previous)
+    ):
+        return current
+    return previous
+
+
+def daily_states_match(a: float, b: float) -> bool:
+    """True if two "energy today" values plausibly belong to the same cycle."""
+    return abs(a - b) <= max(
+        DAILY_STATE_MATCH_MIN_KWH, DAILY_STATE_MATCH_RATIO * max(abs(a), abs(b))
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HourlyEnergySegment:
+    """One local day of Daikin hourly deltas to (partially) write to LTS.
+
+    ``day_start`` is the timezone-aware local midnight; ``deltas`` holds the
+    hourly values in 0.1 kWh (index 0 = 00:00-01:00 local). ``target_hours``
+    limits which hours are written (None = all hours).
+    """
+
+    day_start: datetime
+    deltas: list[int]
+    target_hours: set[int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StoredLtsRow:
+    """An existing statistics row (hourly or 5-minute)."""
+
+    sum: float
+    state: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedLtsRow:
+    """One hourly LTS row to import."""
+
+    start: datetime  # UTC, start of the hour
+    state: float  # kWh since ``last_reset`` (local midnight)
+    sum: float  # absolute, monotone counter (kWh)
+    last_reset: datetime
+
+
+@dataclass(slots=True)
+class LtsRewritePlan:
+    """Hourly rows to import for one statistic."""
+
+    rows: list[PlannedLtsRow] = field(default_factory=list)
+    skipped_no_row: int = 0
+    # The most recent target hour had no row yet (recorder not compiled it).
+    latest_target_pending: bool = False
+    anchor_sum: float | None = None
+
+
+def plan_hourly_lts_rewrite(
+    segments: list[HourlyEnergySegment],
+    *,
+    existing: dict[datetime, StoredLtsRow],
+    sum_before_first_day: float | None,
+    now_utc: datetime,
+    insert_missing: bool,
+) -> LtsRewritePlan:
+    """Plan the hourly rows that put Daikin's per-hour buckets into LTS.
+
+    Each rewritten hour gets exactly Daikin's consumption for that hour, so
+    the end-of-hour consumption HA only saw at the next poll is moved back to
+    the hour it belongs to. The window continues the level of the stored row
+    right before it (``sum - state``, see module notes): hours already
+    rewritten keep their values and nothing is lost or counted twice going
+    into the window. Re-chaining what follows the window is computed by
+    :func:`lts_rechain_adjustment`.
+
+    ``existing`` maps the UTC start of existing hourly rows (within the
+    segments' days) to their values. ``sum_before_first_day`` is the ``sum``
+    of the last row before the first segment's midnight (None if none).
+    Segments must be chronological and target hours contiguous (as produced
+    by :func:`recent_completed_hours_by_local_date`).
+    """
+    plan = LtsRewritePlan()
+    running = sum_before_first_day if sum_before_first_day is not None else 0.0
+    writing_started = False
+    seen_starts: set[datetime] = set()
+    latest_target: tuple[datetime, bool] | None = None  # (start, written)
+
+    for seg in sorted(segments, key=lambda s: s.day_start):
+        deltas = list(seg.deltas[:24]) + [0] * max(0, 24 - len(seg.deltas))
+        state = 0.0
+        for hour, raw in enumerate(deltas):
+            delta = raw / 10.0
+            start_utc = (seg.day_start + timedelta(hours=hour)).astimezone(UTC)
+            if start_utc > now_utc:
+                break
+            state += delta
+            running += delta
+            if start_utc in seen_starts:
+                # DST: two local wall-clock hours mapping to the same UTC hour.
+                continue
+            seen_starts.add(start_utc)
+
+            old = existing.get(start_utc)
+            is_target = seg.target_hours is None or hour in seg.target_hours
+            if not is_target:
+                # Before the window: follow the stored level, so the window
+                # continues exactly where the stored history is.
+                if not writing_started and old is not None:
+                    if old.state is not None and daily_states_match(
+                        old.state, state
+                    ):
+                        running = old.sum + (state - old.state)
+                    else:
+                        running = old.sum
+                continue
+
+            if old is None and not insert_missing:
+                plan.skipped_no_row += 1
+                latest_target = (start_utc, False)
+                continue
+
+            if not writing_started:
+                plan.anchor_sum = round(running - delta, 3)
+                writing_started = True
+            plan.rows.append(
+                PlannedLtsRow(
+                    start=start_utc,
+                    state=round(state, 3),
+                    sum=round(running, 3),
+                    last_reset=seg.day_start,
+                )
+            )
+            latest_target = (start_utc, True)
+
+    plan.latest_target_pending = latest_target is not None and not latest_target[1]
+    return plan
+
+
+def lts_rechain_adjustment(
+    last_row: PlannedLtsRow, recorder_ref: StoredLtsRow | None
+) -> float | None:
+    """``sum`` shift for every row after ``last_row`` (hourly and 5-minute).
+
+    ``recorder_ref`` is the recorder's own (5-minute) row at the end of the
+    last rewritten hour. Its level (``sum - state``) is compared to the level
+    of the rewritten row: polling lag cancels out, so this is ~0 in normal
+    operation and only absorbs real divergence (spurious resets, different
+    counter sources, rows the recorder compiled from a drifted chain).
+    Returns None when nothing needs to (or can safely) be shifted.
+    """
+    if recorder_ref is None or recorder_ref.state is None:
+        return None
+    if not daily_states_match(recorder_ref.state, last_row.state):
+        # Not the same counter cycle (e.g. device reset around midnight).
+        return None
+    gap = (last_row.sum - last_row.state) - (recorder_ref.sum - recorder_ref.state)
+    if abs(gap) < LTS_SUM_ADJUST_EPSILON_KWH:
+        return None
+    return round(gap, 3)
+
+
+# ---------------------------------------------------------------------------
+# Daikin hourly statistics (external statistics ``daikin_local:<mac>_<kind>``)
+#
+# Instead of letting the recorder build long-term statistics from the sensor
+# states and correcting them afterwards, the integration owns one hourly series
+# per counter and rewrites the last 48 hours straight from Daikin's hourly
+# buckets (``prev_1day_*`` + ``curr_day_*``) on every energy refresh.
+# ---------------------------------------------------------------------------
+
+# Series kinds, in display order.
+DAIKIN_STAT_KINDS = ("energy", "cool", "heat", "total")
+# Rows whose sum/state moved less than this (kWh) are not rewritten.
+DAIKIN_STAT_WRITE_EPSILON_KWH = 0.0005
+# Minutes around local midnight during which nothing is written (device and
+# Home Assistant clocks may differ by a few minutes at the day boundary).
+DAIKIN_DAY_BLACKOUT_BEFORE_MIN = 10
+DAIKIN_DAY_BLACKOUT_AFTER_MIN = 10
+# Without proof that the device shifted its days, write again after this long.
+DAIKIN_DAY_ROLLOVER_WAIT_MIN = 60
+# A drop of the device "today" total bigger than this (kWh) is a day shift.
+DAIKIN_DAY_DROP_KWH = 0.05
+# A device day shift is only believed from this local time on (clocks differ by
+# minutes, not hours).
+DAIKIN_DAY_AHEAD_WINDOW_START_MIN = 22 * 60
+
+
+def daikin_statistic_id(domain: str, mac: str, kind: str) -> str:
+    """External statistic id for one counter of one adapter."""
+    slug = re.sub(r"[^0-9a-z]+", "", mac.lower())
+    return f"{domain}:{slug}_{kind}"
+
+
+def daikin_hours_kwh(values: list[int] | None) -> list[float] | None:
+    """24 hourly values in kWh from a parsed Daikin series (0.1 kWh units)."""
+    if not values:
+        return None
+    padded = (list(values) + [0] * 24)[:24]
+    return [v / 10.0 for v in padded]
+
+
+def scale_hourly_profile(
+    profile: list[float], daily_total: float | None, hours: int
+) -> list[float]:
+    """Spread ``daily_total`` over the first ``hours`` hours like ``profile``.
+
+    Used for the total series: Daikin's daily total (``datas``, Wh) is the
+    reference amount, the cool+heat hourly buckets give its shape. Without
+    any cool/heat consumption the total is spread evenly (standby).
+    """
+    hours = max(0, min(24, hours))
+    base = (list(profile) + [0.0] * 24)[:24]
+    if daily_total is None or daily_total < 0:
+        return [v if h < hours else 0.0 for h, v in enumerate(base)]
+    if hours == 0:
+        return [0.0] * 24
+    weight = sum(base[:hours])
+    if weight > 0:
+        factor = daily_total / weight
+        return [round(v * factor, 4) if h < hours else 0.0 for h, v in enumerate(base)]
+    each = round(daily_total / hours, 4)
+    return [each if h < hours else 0.0 for h in range(24)]
+
+
+@dataclass(frozen=True, slots=True)
+class DaikinDay:
+    """One local day of hourly consumption (kWh), index 0 = 00:00-01:00."""
+
+    day_start: datetime  # timezone-aware local midnight
+    hourly_kwh: list[float]
+
+
+def plan_daikin_rows(
+    days: list[DaikinDay], *, anchor_sum: float, now_utc: datetime
+) -> list[PlannedLtsRow]:
+    """Hourly rows for consecutive days, continuing from ``anchor_sum``.
+
+    ``anchor_sum`` is the ``sum`` of the series right before the first day.
+    Hours starting after ``now_utc`` are left out; the current hour is
+    included (it grows on every refresh).
+    """
+    rows: list[PlannedLtsRow] = []
+    running = anchor_sum
+    seen: set[datetime] = set()
+    for day in sorted(days, key=lambda d: d.day_start):
+        state = 0.0
+        for hour, kwh in enumerate((list(day.hourly_kwh) + [0.0] * 24)[:24]):
+            start_utc = (day.day_start + timedelta(hours=hour)).astimezone(UTC)
+            if start_utc > now_utc:
+                break
+            state += kwh
+            running += kwh
+            if start_utc in seen:
+                # DST: two wall-clock hours on one UTC hour; the next row
+                # carries the consumption.
+                continue
+            seen.add(start_utc)
+            rows.append(
+                PlannedLtsRow(
+                    start=start_utc,
+                    state=round(state, 3),
+                    sum=round(running, 3),
+                    last_reset=day.day_start,
+                )
+            )
+    return rows
+
+
+def changed_rows(
+    rows: list[PlannedLtsRow], written: dict[datetime, tuple[float, float]]
+) -> list[PlannedLtsRow]:
+    """Rows that differ from what was last written (``start -> (sum, state)``)."""
+    out = []
+    for row in rows:
+        prev = written.get(row.start)
+        if (
+            prev is None
+            or abs(prev[0] - row.sum) >= DAIKIN_STAT_WRITE_EPSILON_KWH
+            or abs(prev[1] - row.state) >= DAIKIN_STAT_WRITE_EPSILON_KWH
+        ):
+            out.append(row)
+    return out
+
+
+@dataclass(slots=True)
+class DaikinDayGuard:
+    """Decide when Daikin's "today"/"yesterday" match Home Assistant's dates.
+
+    The adapter shifts its arrays at *its* midnight. Writing before it did
+    (device late) would put the previous day in today's hours; writing after
+    an early shift (device ahead) would overwrite yesterday with today's data.
+    Nothing is written close to midnight, and on a new local date only once
+    the device showed it shifted (or after a timeout, e.g. identical days).
+    """
+
+    last_write_date: date | None = None
+    last_curr_total: float | None = None
+    last_prev_signature: tuple | None = None
+    shift_seen_at: datetime | None = None
+    device_ahead_on: date | None = None
+
+    def ok_to_write(
+        self, now_local: datetime, curr_total: float, prev_signature: tuple
+    ) -> bool:
+        """Record what the device reports now; True if writing is safe."""
+        dropped = (
+            self.last_curr_total is not None
+            and curr_total < self.last_curr_total - DAIKIN_DAY_DROP_KWH
+        )
+        prev_changed = (
+            self.last_prev_signature is not None
+            and prev_signature != self.last_prev_signature
+        )
+        self.last_curr_total = curr_total
+        self.last_prev_signature = prev_signature
+        if dropped or prev_changed:
+            self.shift_seen_at = now_local
+
+        minute_of_day = now_local.hour * 60 + now_local.minute
+        if (
+            minute_of_day >= 24 * 60 - DAIKIN_DAY_BLACKOUT_BEFORE_MIN
+            or minute_of_day < DAIKIN_DAY_BLACKOUT_AFTER_MIN
+        ):
+            return False
+        today = now_local.date()
+        if self.last_write_date is None:
+            return True
+        if today == self.last_write_date:
+            if dropped and minute_of_day >= DAIKIN_DAY_AHEAD_WINDOW_START_MIN:
+                # "Today" restarted late in the evening while it is still today
+                # here: the device clock is ahead. Wait for the local date to
+                # catch up. (Earlier in the day a drop is a bad answer, not a
+                # shift; the counters ignore it.)
+                self.device_ahead_on = today
+            return self.device_ahead_on != today
+        midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        shifted = (
+            self.shift_seen_at is not None
+            and self.shift_seen_at
+            >= midnight - timedelta(minutes=DAIKIN_DAY_BLACKOUT_BEFORE_MIN)
+        ) or self.device_ahead_on == today - timedelta(days=1)
+        return shifted or minute_of_day >= DAIKIN_DAY_ROLLOVER_WAIT_MIN
+
+    def mark_written(self, now_local: datetime) -> None:
+        """Remember the local date of the last successful write."""
+        self.last_write_date = now_local.date()
+
+
+def swap_device_consumption_stats(
+    items: list[dict[str, Any]], mapping: dict[str, str]
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]], list[str]]:
+    """Replace statistic ids in Energy dashboard "individual devices".
+
+    Returns ``(new_items, swapped, skipped)``: ``swapped`` lists ``(old, new)``
+    pairs; ``skipped`` the old ids left alone because the new id is already in
+    the dashboard (no duplicate device). ``included_in_stat`` references
+    follow the swapped devices.
+    """
+    present = {item.get("stat_consumption") for item in items}
+    renamed: dict[str, str] = {}
+    skipped: list[str] = []
+    for item in items:
+        old = item.get("stat_consumption")
+        if old not in mapping:
+            continue
+        if mapping[old] in present:
+            skipped.append(old)
+            continue
+        renamed[old] = mapping[old]
+    new_items: list[dict[str, Any]] = []
+    for item in items:
+        new = dict(item)
+        if new.get("stat_consumption") in renamed:
+            new["stat_consumption"] = renamed[new["stat_consumption"]]
+        if new.get("included_in_stat") in renamed:
+            new["included_in_stat"] = renamed[new["included_in_stat"]]
+        new_items.append(new)
+    return new_items, list(renamed.items()), skipped

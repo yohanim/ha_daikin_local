@@ -38,13 +38,14 @@
           "energy_group_total_history_master": "Total history master for this energy group",
           "poll_interval_state_sec": "State polling interval (seconds)",
           "poll_interval_energy_sec": "Energy polling interval (seconds)",
+          "daikin_hourly_statistics": "Daikin hourly statistics for the Energy dashboard (recommended)",
           "auto_history_sync": "Hourly auto-sync of energy statistics to the recorder",
           "insert_missing": "Allow inserting missing hourly statistics rows",
           "history_skip_extra_hours": "Additional hours to skip (current hour is always skipped)",
           "history_hours_to_correct": "Number of previous hours to correct",
           "history_auto_sync_grace_minutes": "Wait this many minutes after each full hour before auto history sync (local time)"
         },
-        "description": "Connection timeout and update interval can override the values from initial setup when set here. For BRP069 adapters with energy support, scheduling uses state vs energy intervals instead of a single global interval. Auto history sync runs after energy refreshes: LTS correction is attempted at most once per local hour (retried on the next energy refresh if it fails). Use the grace period to skip the first minutes of each hour so Daikin or the recorder can settle after the boundary. Insert missing: when correcting history, allow creating LTS rows for hours that do not exist yet (may rarely conflict with the recorder; services can override per call).",
+        "description": "Connection timeout and update interval can override the values from initial setup when set here. For BRP069 adapters with energy support, scheduling uses state vs energy intervals instead of a single global interval. Auto history sync runs after energy refreshes: LTS correction is attempted at most once per local hour (retried on the next energy refresh if it fails). Use the grace period to skip the first minutes of each hour so Daikin or the recorder can settle after the boundary. Insert missing: when correcting history, allow creating LTS rows for hours that do not exist yet (may rarely conflict with the recorder; services can override per call). Daikin hourly statistics: the integration writes Daikin's own hourly data as statistics named daikin_local:MAC_KIND (energy, cool, heat, total), seeded with the sensors' history; point the Energy dashboard at them (service daikin_local.switch_energy_dashboard) and the auto history sync is no longer needed.",
         "title": "Daikin AC options"
       }
     }
@@ -59,6 +60,7 @@
           "energy_group_total_history_master": "Total history master for this energy group",
           "poll_interval_state_sec": "State polling interval (seconds)",
           "poll_interval_energy_sec": "Energy polling interval (seconds)",
+          "daikin_hourly_statistics": "Daikin hourly statistics for the Energy dashboard (recommended)",
           "auto_history_sync": "Hourly auto-sync of energy statistics to the recorder",
           "insert_missing": "Allow inserting missing hourly statistics rows",
           "history_skip_extra_hours": "Additional hours to skip (current hour is always skipped)",
@@ -160,6 +162,20 @@
         "dry_comfort_offset": {
           "name": "Dry comfort offset (°C)",
           "description": "Dry-mode comfort offset in degrees Celsius (-3.0 to 0.0, 0.5 steps)."
+        }
+      }
+    },
+    "switch_energy_dashboard": {
+      "name": "Switch Energy dashboard to Daikin hourly statistics",
+      "description": "Replaces the Daikin energy sensors in the Energy dashboard (individual devices) by the Daikin hourly statistics (daikin_local:...), keeping their display names. History is kept: each series was seeded from its sensor. Use revert to switch back.",
+      "fields": {
+        "revert": {
+          "name": "Revert",
+          "description": "Switch the Energy dashboard back from the Daikin hourly statistics to the sensors."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Only report what would change (see the service response), without saving."
         }
       }
     }
@@ -299,6 +315,17 @@
     "device_unreachable": {
       "title": "{name} is unreachable",
       "description": "Home Assistant has not been able to reach the Daikin unit **{name}** at `{host}` for more than 30 minutes. Its entities stay unavailable until it answers again.\n\nCheck that the unit and its Wi-Fi adapter are powered and connected to your network. If its IP address changed, open the Daikin Local integration and choose **Reconfigure** to enter the new address.\n\nThis issue disappears on its own as soon as the unit responds."
+    },
+    "switch_energy_dashboard": {
+      "title": "Switch the Energy dashboard to Daikin hourly statistics",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Switch the Energy dashboard to Daikin hourly statistics",
+            "description": "{count} Daikin energy sensor(s) in the Energy dashboard (individual devices) can be replaced by the Daikin hourly statistics: each hour then holds exactly what the unit reports for it, with no spikes at the top of the hour and no later correction.\n\nTheir history is kept (it was copied from the sensors) and they keep their display names. You can switch back at any time with the `daikin_local.switch_energy_dashboard` action and `revert: true`.\n\nSelect **Submit** to switch."
+          }
+        }
+      }
     }
   },
   "exceptions": {

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -26,20 +26,35 @@ from custom_components.daikin_local.const import (
 )
 from custom_components.daikin_local.pure import (
     ATTR_DAYS_AGO,
+    DaikinDay,
+    DaikinDayGuard,
+    HourlyEnergySegment,
+    PlannedLtsRow,
+    StoredLtsRow,
     build_service_schema,
+    changed_rows,
     connection_timeout_sec,
     coordinator_poll_interval_sec,
+    daikin_hours_kwh,
+    daikin_statistic_id,
+    daily_states_match,
     domain_poll_intervals_sec,
     format_target_temperature,
     group_has_master,
     history_auto_sync_deferred_by_grace,
     history_skip_hours_from_options,
     history_window_from_entry_and_overrides,
+    lts_rechain_adjustment,
     lts_row_start_to_datetime_non_str,
     main_climate_temperature_limits,
+    monotonic_daily_energy,
+    plan_daikin_rows,
+    plan_hourly_lts_rewrite,
     recent_completed_hours_by_local_date,
     restored_step_status,
+    scale_hourly_profile,
     step_status_extra_data,
+    swap_device_consumption_stats,
     target_humidity_supported,
 )
 
@@ -321,3 +336,331 @@ def test_restored_step_status_same_firmware(status: str) -> None:
 )
 def test_restored_step_status_ignored(saved, firmware) -> None:
     assert restored_step_status(saved, firmware) is None
+
+
+# --- daily counters / LTS rewrite planning -----------------------------------
+
+_TZ = timezone(timedelta(hours=1))  # fixed local offset (no DST)
+_DAY = datetime(2026, 12, 4, tzinfo=_TZ)
+
+
+def _utc_hour(day: datetime, hour: int) -> datetime:
+    return (day + timedelta(hours=hour)).astimezone(UTC)
+
+
+def test_monotonic_daily_energy_ignores_glitch_drop() -> None:
+    # Empty/truncated answer mid-day: keep the last value (no fake HA reset),
+    # even when yesterday was a bigger day.
+    assert monotonic_daily_energy(3.6, 12.0, 0.0, 12.0) == 3.6
+    assert monotonic_daily_energy(3.6, 12.0, None, None) == 3.6
+    assert monotonic_daily_energy(3.6, 12.0, 0.0, None) == 3.6
+    assert monotonic_daily_energy(3.6, 12.0, 3.8, 12.0) == 3.8
+    assert monotonic_daily_energy(None, None, 1.2, None) == 1.2
+
+
+def test_monotonic_daily_energy_accepts_real_rollover() -> None:
+    # After midnight, "yesterday" changed and holds what "today" was.
+    assert monotonic_daily_energy(11.9, 8.0, 0.1, 12.0) == 0.1
+    # Same after a restart (previous yesterday unknown).
+    assert monotonic_daily_energy(11.9, None, 0.1, 12.0) == 0.1
+    # Yesterday changed but to an unrelated value: not a rollover.
+    assert monotonic_daily_energy(11.9, 8.0, 0.1, 3.0) == 11.9
+    # Two identical days in a row: the local date change proves the shift.
+    assert monotonic_daily_energy(11.9, 12.0, 0.1, 12.0) == 11.9
+    assert (
+        monotonic_daily_energy(11.9, 12.0, 0.1, 12.0, local_day_changed=True) == 0.1
+    )
+
+
+def test_daily_states_match_tolerates_poll_lag_only() -> None:
+    assert daily_states_match(3.6, 3.9)
+    assert daily_states_match(20.0, 24.0)
+    assert not daily_states_match(0.2, 11.9)
+
+
+def test_lts_plan_rewrites_window_and_continues_stored_level() -> None:
+    deltas = [3] * 24  # 0.3 kWh every hour (Daikin buckets)
+    # Hours 0..8 rewritten earlier: level 1000.0 (sum = 1000 + state).
+    existing = {
+        _utc_hour(_DAY, h): StoredLtsRow(1000.0 + 0.3 * (h + 1), 0.3 * (h + 1))
+        for h in range(9)
+    }
+    # Hours 9..11 compiled by the recorder from a drifted chain (+38 kWh).
+    for h in (9, 10, 11):
+        existing[_utc_hour(_DAY, h)] = StoredLtsRow(1038.0 + 0.3 * (h + 1), 0.3 * (h + 1))
+    plan = plan_hourly_lts_rewrite(
+        [HourlyEnergySegment(_DAY, deltas, {9, 10, 11})],
+        existing=existing,
+        sum_before_first_day=1000.0,
+        now_utc=_utc_hour(_DAY, 13),
+        insert_missing=False,
+    )
+    assert [r.start for r in plan.rows] == [_utc_hour(_DAY, h) for h in (9, 10, 11)]
+    assert plan.anchor_sum == pytest.approx(1002.7)
+    assert [r.sum for r in plan.rows] == pytest.approx([1003.0, 1003.3, 1003.6])
+    assert [r.state for r in plan.rows] == pytest.approx([3.0, 3.3, 3.6])
+    assert all(r.last_reset == _DAY for r in plan.rows)
+    assert not plan.latest_target_pending
+
+    # Recorder's 5-minute chain at 11:55 still has the drifted level.
+    gap = lts_rechain_adjustment(plan.rows[-1], StoredLtsRow(1038.0 + 3.5, 3.5))
+    assert gap == pytest.approx(-38.0)
+
+
+def test_lts_lag_moves_to_its_hour_without_any_rechain() -> None:
+    """HA saw 0.2 kWh of hour 10 only at the 11:0x poll: no shift needed."""
+    deltas = [0] * 24
+    deltas[10] = 5  # Daikin: 0.5 kWh consumed during 10:00-11:00
+    level = 500.0
+    existing = {_utc_hour(_DAY, h): StoredLtsRow(level, 0.0) for h in range(10)}
+    existing[_utc_hour(_DAY, 10)] = StoredLtsRow(level + 0.3, 0.3)  # HA: 0.3
+    plan = plan_hourly_lts_rewrite(
+        [HourlyEnergySegment(_DAY, deltas, {10})],
+        existing=existing,
+        sum_before_first_day=level,
+        now_utc=_utc_hour(_DAY, 11),
+        insert_missing=False,
+    )
+    assert [r.sum for r in plan.rows] == pytest.approx([level + 0.5])
+    # Recorder's last 5-minute row of 10:xx: state 0.3, same level as ours.
+    assert lts_rechain_adjustment(plan.rows[-1], StoredLtsRow(level + 0.3, 0.3)) is None
+
+
+def test_lts_plan_absorbs_lag_of_recorder_row_before_window() -> None:
+    """Row before the window compiled by HA with lag: continue its level."""
+    deltas = [0] * 24
+    deltas[8] = 4
+    deltas[9] = 2
+    existing = {_utc_hour(_DAY, h): StoredLtsRow(100.0, 0.0) for h in range(8)}
+    # HA saw only 0.3 of hour 8's 0.4 kWh by 09:00.
+    existing[_utc_hour(_DAY, 8)] = StoredLtsRow(100.3, 0.3)
+    existing[_utc_hour(_DAY, 9)] = StoredLtsRow(100.6, 0.6)
+    plan = plan_hourly_lts_rewrite(
+        [HourlyEnergySegment(_DAY, deltas, {9})],
+        existing=existing,
+        sum_before_first_day=100.0,
+        now_utc=_utc_hour(_DAY, 11),
+        insert_missing=False,
+    )
+    # Level 100.0 kept: hour 9 = 0.2 own + 0.1 late part of hour 8; total kept.
+    assert [r.sum for r in plan.rows] == pytest.approx([100.6])
+    assert [r.state for r in plan.rows] == pytest.approx([0.6])
+
+
+def test_lts_plan_window_across_midnight_is_one_chain() -> None:
+    yesterday = _DAY - timedelta(days=1)
+    existing = {
+        _utc_hour(yesterday, h): StoredLtsRow(10.0 + 0.1 * (h + 1), 0.1 * (h + 1))
+        for h in range(22)
+    }
+    existing[_utc_hour(yesterday, 22)] = StoredLtsRow(99.0, 2.3)  # drifted
+    existing[_utc_hour(yesterday, 23)] = StoredLtsRow(99.1, 2.4)  # drifted
+    existing[_utc_hour(_DAY, 0)] = StoredLtsRow(99.5, 0.4)  # drifted
+    plan = plan_hourly_lts_rewrite(
+        [
+            HourlyEnergySegment(_DAY, [5] * 24, {0}),
+            HourlyEnergySegment(yesterday, [1] * 24, {22, 23}),
+        ],
+        existing=existing,
+        sum_before_first_day=10.0,
+        now_utc=_utc_hour(_DAY, 2),
+        insert_missing=False,
+    )
+    starts = [r.start for r in plan.rows]
+    assert starts == [
+        _utc_hour(yesterday, 22),
+        _utc_hour(yesterday, 23),
+        _utc_hour(_DAY, 0),
+    ]
+    assert [r.sum for r in plan.rows] == pytest.approx([12.3, 12.4, 12.9])
+    # Midnight reset of ``state`` with the new day's last_reset.
+    assert [r.state for r in plan.rows] == pytest.approx([2.3, 2.4, 0.5])
+    assert plan.rows[-1].last_reset == _DAY
+
+
+def test_lts_plan_reports_latest_hour_not_compiled_yet() -> None:
+    existing = {_utc_hour(_DAY, h): StoredLtsRow(float(h), None) for h in range(10)}
+    seg = HourlyEnergySegment(_DAY, [10] * 24, {9, 10})
+    kwargs = {
+        "existing": existing,
+        "sum_before_first_day": None,
+        "now_utc": _utc_hour(_DAY, 11),
+    }
+    plan = plan_hourly_lts_rewrite([seg], insert_missing=False, **kwargs)
+    assert [r.start for r in plan.rows] == [_utc_hour(_DAY, 9)]
+    assert plan.skipped_no_row == 1
+    assert plan.latest_target_pending
+    # Row before the window has no state: sum-anchored (8.0 + 1.0).
+    assert plan.rows[0].sum == pytest.approx(9.0)
+
+    plan = plan_hourly_lts_rewrite([seg], insert_missing=True, **kwargs)
+    assert [r.sum for r in plan.rows] == pytest.approx([9.0, 10.0])
+    assert not plan.latest_target_pending
+
+
+def test_lts_rechain_skips_other_counter_cycle() -> None:
+    row = PlannedLtsRow(
+        start=_utc_hour(_DAY, 23), state=11.9, sum=511.9, last_reset=_DAY
+    )
+    # Device already reset (clock ahead): not comparable, do not shift.
+    assert lts_rechain_adjustment(row, StoredLtsRow(512.0, 0.1)) is None
+    assert lts_rechain_adjustment(row, None) is None
+    assert lts_rechain_adjustment(row, StoredLtsRow(512.0, None)) is None
+
+
+def test_lts_plan_ignores_future_hours() -> None:
+    plan = plan_hourly_lts_rewrite(
+        [HourlyEnergySegment(_DAY, [1] * 24, None)],
+        existing={},
+        sum_before_first_day=0.0,
+        now_utc=_utc_hour(_DAY, 2),
+        insert_missing=True,
+    )
+    assert [r.start for r in plan.rows] == [_utc_hour(_DAY, h) for h in range(3)]
+
+
+# --- Daikin hourly statistics -------------------------------------------------
+
+
+def test_daikin_statistic_id_is_valid_slug() -> None:
+    assert daikin_statistic_id("daikin_local", "A0:B1:C2:D3:E4:F5", "energy") == (
+        "daikin_local:a0b1c2d3e4f5_energy"
+    )
+
+
+def test_daikin_hours_kwh_pads_and_converts() -> None:
+    assert daikin_hours_kwh([]) is None
+    hours = daikin_hours_kwh([1, 2, 3])
+    assert hours is not None
+    assert len(hours) == 24
+    assert hours[:4] == pytest.approx([0.1, 0.2, 0.3, 0.0])
+
+
+def test_scale_hourly_profile_matches_daily_total() -> None:
+    profile = [0.0] * 24
+    profile[8] = 1.0
+    profile[9] = 3.0
+    scaled = scale_hourly_profile(profile, 4.4, 24)
+    assert sum(scaled) == pytest.approx(4.4)
+    assert scaled[8] == pytest.approx(1.1)
+    assert scaled[9] == pytest.approx(3.3)
+    # No cool/heat at all: standby spread over the elapsed hours.
+    flat = scale_hourly_profile([0.0] * 24, 0.6, 3)
+    assert flat[:4] == pytest.approx([0.2, 0.2, 0.2, 0.0])
+    # No daily total: profile as is (only elapsed hours).
+    assert scale_hourly_profile(profile, None, 9)[8:10] == pytest.approx([1.0, 0.0])
+
+
+def test_plan_daikin_rows_continues_anchor_over_two_days() -> None:
+    yesterday = _DAY - timedelta(days=1)
+    rows = plan_daikin_rows(
+        [
+            DaikinDay(_DAY, [0.5] * 24),
+            DaikinDay(yesterday, [0.1] * 24),
+        ],
+        anchor_sum=100.0,
+        now_utc=_utc_hour(_DAY, 2),
+    )
+    assert len(rows) == 24 + 3  # yesterday + today 00:00..02:00 (current hour)
+    assert rows[0].start == _utc_hour(yesterday, 0)
+    assert rows[0].sum == pytest.approx(100.1)
+    assert rows[23].sum == pytest.approx(102.4)
+    assert rows[23].state == pytest.approx(2.4)
+    assert rows[24].state == pytest.approx(0.5)
+    assert rows[24].last_reset == _DAY
+    assert rows[-1].sum == pytest.approx(103.9)
+
+
+def test_changed_rows_only_returns_moved_hours() -> None:
+    rows = plan_daikin_rows(
+        [DaikinDay(_DAY, [0.1] * 24)], anchor_sum=0.0, now_utc=_utc_hour(_DAY, 3)
+    )
+    written = {r.start: (r.sum, r.state) for r in rows}
+    assert changed_rows(rows, written) == []
+    later = [0.1] * 24
+    later[2] = 0.3  # late bucket: hour 2 and everything after moves
+    rows2 = plan_daikin_rows(
+        [DaikinDay(_DAY, later)], anchor_sum=0.0, now_utc=_utc_hour(_DAY, 3)
+    )
+    assert [r.start for r in changed_rows(rows2, written)] == [
+        _utc_hour(_DAY, 2),
+        _utc_hour(_DAY, 3),
+    ]
+
+
+def _local(hour: int, minute: int = 0, day: int = 4) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=_TZ)
+
+
+def test_day_guard_blackout_and_device_late() -> None:
+    guard = DaikinDayGuard()
+    assert guard.ok_to_write(_local(22), 9.0, ("a",))
+    guard.mark_written(_local(22))
+    assert not guard.ok_to_write(_local(23, 55), 9.5, ("a",))  # blackout
+    assert not guard.ok_to_write(_local(0, 5, day=5), 9.6, ("a",))  # blackout
+    # New local day, device has not shifted yet (same "yesterday", growing).
+    assert not guard.ok_to_write(_local(0, 20, day=5), 9.6, ("a",))
+    # The device shifts: "today" restarts, "yesterday" changes.
+    assert guard.ok_to_write(_local(0, 25, day=5), 0.1, ("b",))
+
+
+def test_day_guard_shift_in_blackout_counts() -> None:
+    guard = DaikinDayGuard()
+    assert guard.ok_to_write(_local(22), 9.0, ("a",))
+    guard.mark_written(_local(22))
+    assert not guard.ok_to_write(_local(0, 2, day=5), 0.0, ("b",))
+    assert guard.ok_to_write(_local(0, 15, day=5), 0.1, ("b",))
+
+
+def test_day_guard_identical_days_timeout() -> None:
+    guard = DaikinDayGuard()
+    assert guard.ok_to_write(_local(22), 0.0, ("z",))
+    guard.mark_written(_local(22))
+    assert not guard.ok_to_write(_local(0, 30, day=5), 0.0, ("z",))
+    assert guard.ok_to_write(_local(1, 0, day=5), 0.0, ("z",))
+
+
+def test_day_guard_device_ahead_blocks_until_local_midnight() -> None:
+    guard = DaikinDayGuard()
+    assert guard.ok_to_write(_local(21), 9.0, ("a",))
+    guard.mark_written(_local(21))
+    # Device clock 30 min ahead: its "today" restarts at 23:30 local.
+    assert not guard.ok_to_write(_local(23, 30), 0.0, ("b",))
+    assert not guard.ok_to_write(_local(23, 40), 0.1, ("b",))
+    assert guard.ok_to_write(_local(0, 15, day=5), 0.2, ("b",))
+
+
+def test_swap_device_consumption_stats() -> None:
+    items = [
+        {"stat_consumption": "sensor.salon_energy"},
+        {"stat_consumption": "sensor.chambre_energy", "name": "Chambre"},
+        {"stat_consumption": "sensor.prise", "included_in_stat": "sensor.salon_energy"},
+        {"stat_consumption": "daikin_local:bb_energy"},
+        {"stat_consumption": "sensor.bureau_energy"},
+    ]
+    mapping = {
+        "sensor.salon_energy": "daikin_local:aa_energy",
+        "sensor.chambre_energy": "daikin_local:cc_energy",
+        "sensor.bureau_energy": "daikin_local:bb_energy",  # already present
+        "sensor.absent": "daikin_local:dd_energy",
+    }
+    new, swapped, skipped = swap_device_consumption_stats(items, mapping)
+    assert swapped == [
+        ("sensor.salon_energy", "daikin_local:aa_energy"),
+        ("sensor.chambre_energy", "daikin_local:cc_energy"),
+    ]
+    assert skipped == ["sensor.bureau_energy"]
+    assert new[0] == {"stat_consumption": "daikin_local:aa_energy"}
+    assert new[1] == {"stat_consumption": "daikin_local:cc_energy", "name": "Chambre"}
+    assert new[2]["included_in_stat"] == "daikin_local:aa_energy"
+    assert new[4] == {"stat_consumption": "sensor.bureau_energy"}
+    assert items[0] == {"stat_consumption": "sensor.salon_energy"}  # input untouched
+
+
+def test_day_guard_midday_glitch_does_not_block() -> None:
+    guard = DaikinDayGuard()
+    assert guard.ok_to_write(_local(10), 5.0, ("a",))
+    guard.mark_written(_local(10))
+    # Truncated answer at noon: not a day shift.
+    assert guard.ok_to_write(_local(12), 1.0, ("a",))
+    assert guard.ok_to_write(_local(12, 5), 5.2, ("a",))
