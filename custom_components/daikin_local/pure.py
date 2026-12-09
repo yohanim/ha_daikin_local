@@ -82,13 +82,13 @@ def recent_completed_hours_by_local_date(
 
 
 def history_skip_hours_from_options(options: dict) -> int:
-    """Compute total hours to skip (includes current hour)."""
-    if CONF_HISTORY_SKIP_EXTRA_HOURS in options:
-        extra = int(options.get(CONF_HISTORY_SKIP_EXTRA_HOURS) or 0)
-        return max(1, 1 + extra)
+    """Compute total hours to skip (includes current hour).
 
-    legacy_total = int(options.get("history_skip_hours") or 2)
-    return max(1, legacy_total)
+    The extra hours default to 1. (Older entries' ``history_skip_hours`` was
+    converted by the config entry migration to version 3.)
+    """
+    extra = int(options.get(CONF_HISTORY_SKIP_EXTRA_HOURS, 1) or 0)
+    return max(1, 1 + extra)
 
 
 def history_window_from_entry_and_overrides(
@@ -441,9 +441,8 @@ def plan_hourly_lts_rewrite(
     latest_target: tuple[datetime, bool] | None = None  # (start, written)
 
     for seg in sorted(segments, key=lambda s: s.day_start):
-        deltas = list(seg.deltas[:24]) + [0] * max(0, 24 - len(seg.deltas))
         state = 0.0
-        for hour, raw in enumerate(deltas):
+        for hour, raw in enumerate(normalize_24_hours(seg.deltas)):
             delta = raw / 10.0
             start_utc = (seg.day_start + timedelta(hours=hour)).astimezone(UTC)
             if start_utc > now_utc:
@@ -523,8 +522,6 @@ def lts_rechain_adjustment(
 # buckets (``prev_1day_*`` + ``curr_day_*``) on every energy refresh.
 # ---------------------------------------------------------------------------
 
-# Series kinds, in display order.
-DAIKIN_STAT_KINDS = ("energy", "cool", "heat", "total")
 # Rows whose sum/state moved less than this (kWh) are not rewritten.
 DAIKIN_STAT_WRITE_EPSILON_KWH = 0.0005
 # Minutes around local midnight during which nothing is written (device and

@@ -129,9 +129,9 @@ def test_history_skip_hours_prefers_new_option() -> None:
     assert history_skip_hours_from_options(opts) == 3
 
 
-def test_history_skip_hours_legacy_key() -> None:
-    opts = {"history_skip_hours": 4}
-    assert history_skip_hours_from_options(opts) == 4
+def test_history_skip_hours_defaults_to_one_extra_hour() -> None:
+    assert history_skip_hours_from_options({}) == 2
+    assert history_skip_hours_from_options({CONF_HISTORY_SKIP_EXTRA_HOURS: 0}) == 1
 
 
 def test_history_window_override_disables_clamp() -> None:
