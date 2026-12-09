@@ -1,46 +1,83 @@
 """Daikin hourly statistics against the real recorder and Energy manager.
 
-Runs on both CI harnesses (Home Assistant 2026.11 floor and latest).
+Runs on both CI harnesses (Home Assistant floor and latest).
 """
 
 from __future__ import annotations
 
-from datetime import timedelta
+import asyncio
+from datetime import datetime, timedelta
 from itertools import pairwise
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 pytest.importorskip("homeassistant")
 pytest.importorskip("pytest_homeassistant")
 
+from homeassistant.components.energy.data import async_get_manager
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.models import (
-    StatisticMeanType,
-    StatisticMetaData,
-)
 from homeassistant.components.recorder.statistics import (
     StatisticData,
+    async_add_external_statistics,
     async_import_statistics,
     statistics_during_period,
 )
-from homeassistant.const import UnitOfEnergy
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry
 from pytest_homeassistant.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.daikin_local import coordinator as coord_mod
+from custom_components.daikin_local.const import (
+    ATTR_ENERGY_TODAY,
+    CONF_ENERGY_GROUP_ID,
+    CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER,
+    DOMAIN,
+)
+from custom_components.daikin_local.coordinator import DaikinCoordinator
 from custom_components.daikin_local.external_statistics import (
+    ISSUE_SWITCH_ENERGY_DASHBOARD,
+    DaikinGapFill,
     DaikinSeries,
     DaikinStatisticsWriter,
+    adapter_display_name,
+    async_energy_dashboard_uses_series,
     async_existing_statistic_ids,
+    async_group_total_plan,
+    async_statistic_labels,
     async_swap_energy_dashboard,
+    async_update_switch_issue,
+    row_start,
+    statistic_metadata,
 )
-from custom_components.daikin_local.pure import DaikinDay
+from custom_components.daikin_local.pure import (
+    DaikinDay,
+    DaikinDayGuard,
+    GapReferenceDay,
+    daikin_statistic_name,
+)
+from custom_components.daikin_local.repairs import async_create_fix_flow
 
 pytestmark = pytest.mark.requires_ha
 
 SENSOR = "sensor.salon_energy"
 SERIES = "daikin_local:a0b1c2d3e4f5_energy"
+
+
+def test_row_start_reads_timestamps_and_datetimes() -> None:
+    start = datetime(2026, 3, 29, 1, tzinfo=dt_util.get_time_zone("Europe/Paris"))
+    expected = dt_util.as_utc(start)
+
+    assert row_start({"start": start.timestamp()}) == expected
+    assert row_start({"start": start}) == expected
+    assert row_start({"start": start}).tzinfo is not None
+    assert row_start({}) is None
 
 
 async def _hour_rows(hass, statistic_id, start, end):
@@ -60,20 +97,28 @@ async def _hour_rows(hass, statistic_id, start, end):
     ]
 
 
+def _hours_by_start(rows: list[tuple]) -> dict:
+    """kWh of each hourly row (difference with the previous row's sum)."""
+    sums = dict(rows)
+    return {
+        start: round(sums[start] - sums[prev], 3)
+        for prev, start in pairwise(sorted(sums))
+    }
+
+
+def _hours_of(hours: dict, day, first_hour: int = 0) -> list:
+    """kWh of the hours of a local day from ``first_hour`` on (None: no row)."""
+    return [
+        hours.get(dt_util.as_utc(day + timedelta(hours=h)))
+        for h in range(first_hour, 24)
+    ]
+
+
 async def _seed_sensor_history(hass, day_start) -> None:
     """24 hours of sensor statistics, sum 11..34 (1 kWh per hour)."""
-    metadata = StatisticMetaData(
-        mean_type=StatisticMeanType.NONE,
-        has_sum=True,
-        name=None,
-        source="recorder",
-        statistic_id=SENSOR,
-        unit_class="energy",
-        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    )
     async_import_statistics(
         hass,
-        metadata,
+        statistic_metadata(SENSOR, None, source="recorder"),
         [
             StatisticData(
                 start=dt_util.as_utc(day_start + timedelta(hours=h)),
@@ -173,8 +218,6 @@ async def test_new_series_without_sensor_history_starts_at_zero(
 
 @pytest.mark.asyncio
 async def test_swap_energy_dashboard(hass) -> None:
-    from homeassistant.components.energy.data import async_get_manager
-
     manager = await async_get_manager(hass)
     await manager.async_update(
         {
@@ -211,13 +254,6 @@ async def test_swap_energy_dashboard(hass) -> None:
 
 def _register_salon(hass):
     """A loaded Daikin entry whose energy sensor is ``SENSOR``."""
-    from types import SimpleNamespace
-
-    from homeassistant.helpers import entity_registry as er
-    from pytest_homeassistant.common import MockConfigEntry
-
-    from custom_components.daikin_local.const import ATTR_ENERGY_TODAY, DOMAIN
-
     mac = "a0b1c2d3e4f5"
     entry = MockConfigEntry(domain=DOMAIN, data={"host": "192.0.2.10"}, title="Salon")
     entry.add_to_hass(hass)
@@ -236,15 +272,6 @@ async def test_switch_repair_offered_as_soon_as_series_is_written(
     recorder_mock, hass
 ) -> None:
     """No wait for the recorder commit, nor for the hourly re-check."""
-    from homeassistant.components.energy.data import async_get_manager
-    from homeassistant.helpers import issue_registry as ir
-
-    from custom_components.daikin_local.const import DOMAIN
-    from custom_components.daikin_local.external_statistics import (
-        ISSUE_SWITCH_ENERGY_DASHBOARD,
-        async_update_switch_issue,
-    )
-
     _register_salon(hass)
     manager = await async_get_manager(hass)
     await manager.async_update(
@@ -275,16 +302,6 @@ async def test_switch_repair_offered_as_soon_as_series_is_written(
 
 @pytest.mark.asyncio
 async def test_switch_repair_offered_then_fixed(recorder_mock, hass) -> None:
-    from homeassistant.components.energy.data import async_get_manager
-    from homeassistant.helpers import issue_registry as ir
-
-    from custom_components.daikin_local.const import DOMAIN
-    from custom_components.daikin_local.external_statistics import (
-        ISSUE_SWITCH_ENERGY_DASHBOARD,
-        async_update_switch_issue,
-    )
-    from custom_components.daikin_local.repairs import async_create_fix_flow
-
     _register_salon(hass)
     today = dt_util.start_of_local_day() - timedelta(days=1)
     await DaikinStatisticsWriter(hass).async_write(
@@ -316,9 +333,6 @@ async def test_switch_repair_offered_then_fixed(recorder_mock, hass) -> None:
     flow.handler = DOMAIN
     flow.flow_id = "test"
     flow.context = {"issue_id": ISSUE_SWITCH_ENERGY_DASHBOARD}
-    if not isinstance(getattr(type(flow), "issue_id", None), property):
-        # Older cores: the flow manager sets the attribute itself.
-        flow.issue_id = ISSUE_SWITCH_ENERGY_DASHBOARD
     form = await flow.async_step_init()
     assert form["type"] == "form"
     done = await flow.async_step_confirm({})
@@ -340,8 +354,6 @@ _HISTORY_OPTIONS = {
 
 
 async def _use_in_dashboard(hass, stat: str) -> None:
-    from homeassistant.components.energy.data import async_get_manager
-
     manager = await async_get_manager(hass)
     await manager.async_update(
         {"energy_sources": [], "device_consumption": [{"stat_consumption": stat}]}
@@ -350,15 +362,8 @@ async def _use_in_dashboard(hass, stat: str) -> None:
 
 @pytest.mark.asyncio
 async def test_history_sync_pauses_while_dashboard_uses_series(hass) -> None:
-    from types import SimpleNamespace
-
-    from custom_components.daikin_local import coordinator as mod
-    from custom_components.daikin_local.external_statistics import (
-        async_energy_dashboard_uses_series,
-    )
-
     mac = "70:66:55:73:26:9A"
-    coordinator = object.__new__(mod.DaikinCoordinator)
+    coordinator = object.__new__(DaikinCoordinator)
     coordinator.hass = hass
     coordinator.name = "salon"
     coordinator.device = SimpleNamespace(mac=mac)
@@ -382,10 +387,6 @@ async def test_history_sync_pauses_while_dashboard_uses_series(hass) -> None:
 async def test_options_hide_history_correction_once_switched(
     hass, enable_custom_integrations
 ) -> None:
-    from pytest_homeassistant.common import MockConfigEntry
-
-    from custom_components.daikin_local.const import DOMAIN
-
     options = {"auto_history_sync": True, "history_hours_to_correct": 5}
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -420,15 +421,6 @@ async def test_options_hide_history_correction_once_switched(
 @pytest.mark.asyncio
 async def test_missed_days_estimated_from_daily_totals(recorder_mock, hass) -> None:
     """HA down from day-3 14:00 to today: the gap is filled before the window."""
-    from homeassistant.components.recorder.statistics import (
-        async_add_external_statistics,
-    )
-
-    from custom_components.daikin_local.external_statistics import (
-        DaikinGapFill,
-        _metadata,
-    )
-
     await hass.config.async_set_time_zone("UTC")
     today = dt_util.start_of_local_day()
     yesterday, d2, d3 = (today - timedelta(days=n) for n in (1, 2, 3))
@@ -440,7 +432,9 @@ async def test_missed_days_estimated_from_daily_totals(recorder_mock, hass) -> N
         running += 0.5
         history.append(StatisticData(start=dt_util.as_utc(hour), sum=running))
         hour += timedelta(hours=1)
-    async_add_external_statistics(hass, _metadata(stat, "Salon total"), history)
+    async_add_external_statistics(
+        hass, statistic_metadata(stat, "Salon total"), history
+    )
     await async_wait_recording_done(hass)
 
     await DaikinStatisticsWriter(hass).async_write(
@@ -456,43 +450,23 @@ async def test_missed_days_estimated_from_daily_totals(recorder_mock, hass) -> N
     )
     await async_wait_recording_done(hass)
 
-    rows = dict(
-        await _hour_rows(
-            hass,
-            stat,
-            dt_util.as_utc(d3 - timedelta(hours=1)),
-            dt_util.as_utc(today + timedelta(days=1)),
-        )
+    rows = await _hour_rows(
+        hass,
+        stat,
+        dt_util.as_utc(d3 - timedelta(hours=1)),
+        dt_util.as_utc(today + timedelta(days=1)),
     )
-    starts = sorted(rows)
-    hours = {
-        start: round(rows[start] - rows[prev], 3)
-        for prev, start in pairwise(starts)
-    }
-
-    def day_hours(day):
-        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(24)]
+    hours = _hours_by_start(rows)
 
     # Day-3: 14 recorded hours kept, the other 8 kWh spread like equivalent days.
-    assert day_hours(d3) == [0.5] * 14 + [0.8] * 10
-    assert day_hours(d2) == [1.0] * 24  # Daikin total for that day: 24 kWh
-    assert day_hours(yesterday) == [1.0] * 24  # window continues the level
+    assert _hours_of(hours, d3) == [0.5] * 14 + [0.8] * 10
+    assert _hours_of(hours, d2) == [1.0] * 24  # Daikin total for that day: 24 kWh
+    assert _hours_of(hours, yesterday) == [1.0] * 24  # window continues the level
     assert len(rows) == 1 + 24 * 3 + 3
 
 
 @pytest.mark.asyncio
 async def test_group_total_written_by_the_carrier_only(hass) -> None:
-    from pytest_homeassistant.common import MockConfigEntry
-
-    from custom_components.daikin_local.const import (
-        CONF_ENERGY_GROUP_ID,
-        CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER,
-        DOMAIN,
-    )
-    from custom_components.daikin_local.external_statistics import (
-        async_group_total_plan,
-    )
-
     def add(mac, **options):
         entry = MockConfigEntry(domain=DOMAIN, unique_id=mac, options=options)
         entry.add_to_hass(hass)
@@ -536,15 +510,6 @@ async def test_group_total_written_by_the_carrier_only(hass) -> None:
 @pytest.mark.asyncio
 async def test_missed_days_without_comparison_spread_evenly(recorder_mock, hass) -> None:
     """No complete past day: the series' even share of the real total."""
-    from homeassistant.components.recorder.statistics import (
-        async_add_external_statistics,
-    )
-
-    from custom_components.daikin_local.external_statistics import (
-        DaikinGapFill,
-        _metadata,
-    )
-
     await hass.config.async_set_time_zone("UTC")
     today = dt_util.start_of_local_day()
     yesterday, d2, d3 = (today - timedelta(days=n) for n in (1, 2, 3))
@@ -555,7 +520,7 @@ async def test_missed_days_without_comparison_spread_evenly(recorder_mock, hass)
         StatisticData(start=dt_util.as_utc(d3 + timedelta(hours=h)), sum=0.1 * (h + 2))
         for h in range(-1, 14)
     ]
-    async_add_external_statistics(hass, _metadata(stat, "Salon cool"), history)
+    async_add_external_statistics(hass, statistic_metadata(stat, "Salon cool"), history)
     await async_wait_recording_done(hass)
 
     await DaikinStatisticsWriter(hass).async_write(
@@ -575,36 +540,21 @@ async def test_missed_days_without_comparison_spread_evenly(recorder_mock, hass)
     )
     await async_wait_recording_done(hass)
 
-    rows = dict(
+    hours = _hours_by_start(
         await _hour_rows(
             hass, stat, dt_util.as_utc(d3 - timedelta(hours=1)), dt_util.as_utc(today)
         )
     )
-    starts = sorted(rows)
-    hours = {
-        start: round(rows[start] - rows[prev], 3) for prev, start in pairwise(starts)
-    }
-
-    def day_hours(day):
-        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(24)]
 
     # Day-3: half of 12 kWh, 1.4 kWh already recorded, 4.6 kWh over 10 hours.
-    assert day_hours(d3) == [0.1] * 14 + [0.46] * 10
-    assert day_hours(d2) == [0.5] * 24
-    assert day_hours(yesterday) == [0.2] * 24
-
-
-def _hours_by_start(rows: list[tuple]) -> dict:
-    sums = dict(rows)
-    starts = sorted(sums)
-    return {start: round(sums[start] - sums[prev], 3) for prev, start in pairwise(starts)}
+    assert _hours_of(hours, d3) == [0.1] * 14 + [0.46] * 10
+    assert _hours_of(hours, d2) == [0.5] * 24
+    assert _hours_of(hours, yesterday) == [0.2] * 24
 
 
 @pytest.mark.asyncio
 async def test_first_install_fills_after_copied_history(recorder_mock, hass) -> None:
     """Case 1: the sensors' history stops before yesterday (HA was down)."""
-    from custom_components.daikin_local.external_statistics import DaikinGapFill
-
     await hass.config.async_set_time_zone("UTC")
     today = dt_util.start_of_local_day()
     yesterday, d2, d3 = (today - timedelta(days=n) for n in (1, 2, 3))
@@ -620,15 +570,7 @@ async def test_first_install_fills_after_copied_history(recorder_mock, hass) -> 
         hour += timedelta(hours=1)
     async_import_statistics(
         hass,
-        StatisticMetaData(
-            mean_type=StatisticMeanType.NONE,
-            has_sum=True,
-            name=None,
-            source="recorder",
-            statistic_id=sensor,
-            unit_class="energy",
-            unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        ),
+        statistic_metadata(sensor, None, source="recorder"),
         history,
     )
     await async_wait_recording_done(hass)
@@ -656,12 +598,9 @@ async def test_first_install_fills_after_copied_history(recorder_mock, hass) -> 
         )
     )
 
-    def day_hours(day):
-        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(24)]
-
-    assert day_hours(d3) == [0.5] * 14 + [0.8] * 10  # copied, then estimated
-    assert day_hours(d2) == [1.0] * 24
-    assert day_hours(yesterday) == [1.0] * 24
+    assert _hours_of(hours, d3) == [0.5] * 14 + [0.8] * 10  # copied, then estimated
+    assert _hours_of(hours, d2) == [1.0] * 24
+    assert _hours_of(hours, yesterday) == [1.0] * 24
 
 
 @pytest.mark.asyncio
@@ -669,9 +608,6 @@ async def test_first_install_without_history_starts_a_week_back(
     recorder_mock, hass
 ) -> None:
     """Case 2: no history at all; the unit's yesterday is the reference."""
-    from custom_components.daikin_local.external_statistics import DaikinGapFill
-    from custom_components.daikin_local.pure import GapReferenceDay
-
     await hass.config.async_set_time_zone("UTC")
     today = dt_util.start_of_local_day()
     yesterday, d2, d3, d4 = (today - timedelta(days=n) for n in (1, 2, 3, 4))
@@ -703,12 +639,154 @@ async def test_first_install_without_history_starts_a_week_back(
     assert len(rows) == 4 * 24
     hours = _hours_by_start(rows)
 
-    def evening_of(day):
-        return [hours.get(dt_util.as_utc(day + timedelta(hours=h))) for h in range(18, 24)]
-
     # Half of each day's total (yesterday's share), in yesterday's hours.
-    assert evening_of(d4) == [0.5] * 6
-    assert evening_of(d3) == [2.0] * 6
-    assert evening_of(d2) == [1.0] * 6
-    assert evening_of(yesterday) == [1.0] * 6
+    assert _hours_of(hours, d4, 18) == [0.5] * 6
+    assert _hours_of(hours, d3, 18) == [2.0] * 6
+    assert _hours_of(hours, d2, 18) == [1.0] * 6
+    assert _hours_of(hours, yesterday, 18) == [1.0] * 6
     assert rows[-1][1] == pytest.approx(3 + 12 + 6 + 6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zone", "day", "rows_in_day"),
+    [
+        pytest.param("Asia/Kolkata", (2026, 12, 7), 24, id="half-hour-offset"),
+        pytest.param("Europe/Paris", (2026, 10, 25), 25, id="clocks-back"),
+        pytest.param("Europe/Paris", (2026, 3, 29), 23, id="clocks-forward"),
+    ],
+)
+async def test_series_written_on_whole_utc_hours(
+    recorder_mock, hass, zone, day, rows_in_day
+) -> None:
+    """The recorder accepts every row, and the sums keep one chain."""
+    await hass.config.async_set_time_zone(zone)
+    first = datetime(*day, tzinfo=dt_util.get_time_zone(zone))
+    second = dt_util.start_of_local_day(first + timedelta(hours=36))
+    stat = "daikin_local:a0b1c2d3e4f5_cool"
+    sent = await DaikinStatisticsWriter(hass).async_write(
+        [
+            DaikinSeries(
+                statistic_id=stat,
+                name="Salon cool",
+                days=[DaikinDay(first, [0.5] * 24), DaikinDay(second, [0.5] * 24)],
+            )
+        ],
+        now_utc=dt_util.as_utc(second + timedelta(days=1)),
+    )
+    await async_wait_recording_done(hass)
+
+    rows = await _hour_rows(
+        hass,
+        stat,
+        dt_util.as_utc(first) - timedelta(hours=1),
+        dt_util.as_utc(second) + timedelta(days=1),
+    )
+    assert sent == len(rows) == rows_in_day + 24
+    starts = [start for start, _ in rows]
+    assert all(start.minute == 0 for start in starts)
+    assert all(b - a == timedelta(hours=1) for a, b in pairwise(starts))
+    assert rows[rows_in_day - 1][1] == pytest.approx(12.0)  # first day complete
+    assert rows[-1][1] == pytest.approx(24.0)
+
+
+@pytest.mark.asyncio
+async def test_statistic_names_follow_language_and_device_name(
+    hass, enable_custom_integrations
+) -> None:
+    mac = "70:66:55:73:26:9a"
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=mac, title="192.0.2.10")
+    entry.add_to_hass(hass)
+    device = SimpleNamespace(mac=mac, values={"name": "Salon"})
+
+    # Not registered yet: the unit's own name, not the host.
+    assert adapter_display_name(hass, entry, device) == "Salon"
+    registry = dr.async_get(hass)
+    registered = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        connections={(dr.CONNECTION_NETWORK_MAC, mac)},
+        name="Salon",
+    )
+    registry.async_update_device(registered.id, name_by_user="Séjour")
+    assert adapter_display_name(hass, entry, device) == "Séjour"
+
+    hass.config.language = "fr"
+    labels = await async_statistic_labels(hass)
+    assert daikin_statistic_name("Séjour", "cool", labels) == (
+        "Séjour Énergie froid (horaire Daikin)"
+    )
+    hass.config.language = "en"
+    labels = await async_statistic_labels(hass)
+    assert daikin_statistic_name("Séjour", "total", labels, group="PAC_1") == (
+        "Séjour Total energy of group PAC_1 (Daikin hourly)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_statistics_written_in_background_in_order(hass) -> None:
+    """The update does not wait; snapshots are written one at a time.
+
+    A snapshot still waiting is replaced by the newest one, and no write
+    overlaps a history correction of the adapter.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "192.0.2.10"})
+    entry.add_to_hass(hass)
+    release = asyncio.Event()
+    written: list[str] = []
+
+    class SlowWriter:
+        async def async_write(self, series, *, now_utc):
+            assert coordinator._history_sync_lock.locked()
+            await release.wait()
+            written.append(series[0].name)
+            return 1
+
+    coordinator = object.__new__(DaikinCoordinator)
+    coordinator.hass = hass
+    coordinator.name = "salon"
+    coordinator.config_entry = entry
+    coordinator.device = SimpleNamespace(
+        mac="a0b1c2d3e4f5", support_energy_consumption=True
+    )
+    coordinator._daikin_stats = SlowWriter()
+    coordinator._daikin_day_guard = DaikinDayGuard()
+    coordinator._daikin_stats_pending = None
+    coordinator._daikin_stats_task = None
+    coordinator._history_sync_lock = asyncio.Lock()
+
+    snapshots = iter(["first", "second", "third"])
+
+    def build(*_args, **_kwargs):
+        return [DaikinSeries(statistic_id=SERIES, name=next(snapshots), days=[])]
+
+    now = dt_util.utcnow()
+    with (
+        patch.object(coord_mod, "recorder_ready", return_value=True),
+        patch.object(
+            coord_mod, "async_group_total_plan", AsyncMock(return_value=(True, None))
+        ),
+        patch.object(
+            coord_mod, "async_statistic_labels", AsyncMock(return_value={})
+        ),
+        patch.object(coord_mod, "build_daikin_series", build),
+        patch.object(
+            coord_mod, "async_update_switch_issue", AsyncMock()
+        ) as switch_issue,
+    ):
+        for _ in range(3):
+            await asyncio.wait_for(
+                coordinator._async_schedule_daikin_statistics(now), timeout=1
+            )
+        assert written == []  # the update did not wait for the recorder
+        guard = coordinator._daikin_day_guard
+        assert guard.last_write_date == dt_util.as_local(now).date()
+        release.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    # "second" was still waiting when "third" came: the newest replaced it, and
+    # it is written last. ("first" is written too: Home Assistant starts the
+    # task eagerly, so it was already being written.)
+    assert written[-1] == "third"
+    assert "second" not in written
+    assert switch_issue.await_count == len(written)
+    assert coordinator._daikin_stats_task.done()

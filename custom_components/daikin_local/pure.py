@@ -26,6 +26,8 @@ from .const import (
     CONF_POLL_INTERVAL_ENERGY_SEC,
     CONF_POLL_INTERVAL_SEC,
     CONF_POLL_INTERVAL_STATE_SEC,
+    DEFAULT_POLL_INTERVAL_ENERGY_SEC,
+    DEFAULT_POLL_INTERVAL_STATE_SEC,
     TIMEOUT_SEC,
 )
 
@@ -34,16 +36,22 @@ ATTR_DAYS_AGO = "days_ago"
 ATTR_ENTITY_ID = "entity_id"
 
 
+def energy_group(entry: Any) -> str:
+    """The entry's energy group id ("" when it belongs to none)."""
+    return (entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip()
+
+
+def is_group_master(entry: Any) -> bool:
+    """True if the entry carries its energy group's total."""
+    return bool(entry.options.get(CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False))
+
+
 def group_has_master(entries: list[Any], group: str) -> bool:
     """True if some entry marks itself master for this non-empty group id."""
     g = group.strip()
     if not g:
         return False
-    return any(
-        (e.options.get(CONF_ENERGY_GROUP_ID) or "").strip() == g
-        and bool(e.options.get(CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False))
-        for e in entries
-    )
+    return any(energy_group(e) == g and is_group_master(e) for e in entries)
 
 
 def recent_completed_hours_by_local_date(
@@ -119,19 +127,6 @@ def history_auto_sync_deferred_by_grace(
     return now_local.minute < grace
 
 
-def lts_row_start_to_datetime_non_str(
-    start: datetime | float | None,
-) -> datetime | None:
-    """Convert LTS row ``start`` when it is not a string (strings: use HA in coordinator)."""
-    if start is None:
-        return None
-    if isinstance(start, datetime):
-        return start
-    if isinstance(start, (int, float)):
-        return datetime.fromtimestamp(float(start), tz=UTC)
-    return None
-
-
 def connection_timeout_sec(entry_data: dict, entry_options: dict) -> int:
     """HTTP request timeout (seconds): options override data when set."""
     return (
@@ -152,8 +147,14 @@ def coordinator_poll_interval_sec(entry_data: dict, entry_options: dict) -> int:
 
 def domain_poll_intervals_sec(entry_options: dict) -> tuple[int, int]:
     """Return ``(state_interval_s, energy_interval_s)`` for BRP069 domain polling."""
-    state_s = int(entry_options.get(CONF_POLL_INTERVAL_STATE_SEC) or 900)
-    energy_s = int(entry_options.get(CONF_POLL_INTERVAL_ENERGY_SEC) or 90)
+    state_s = int(
+        entry_options.get(CONF_POLL_INTERVAL_STATE_SEC)
+        or DEFAULT_POLL_INTERVAL_STATE_SEC
+    )
+    energy_s = int(
+        entry_options.get(CONF_POLL_INTERVAL_ENERGY_SEC)
+        or DEFAULT_POLL_INTERVAL_ENERGY_SEC
+    )
     return state_s, energy_s
 
 
@@ -286,7 +287,9 @@ def build_service_schema(insert_missing_validator: Any) -> vol.Schema:
     """Build the service call schema; ``insert_missing_validator`` is ``cv.boolean`` in production."""
     return vol.Schema(
         {
-            vol.Optional(ATTR_DAYS_AGO, default=0): vol.All(
+            # No effect any more (the hour window decides), still accepted so
+            # existing automations keep working.
+            vol.Optional(ATTR_DAYS_AGO): vol.All(
                 vol.Coerce(int), vol.Range(min=0, max=1)
             ),
             vol.Optional(ATTR_ENTITY_ID): vol.Coerce(str),
@@ -543,12 +546,74 @@ def daikin_statistic_id(domain: str, mac: str, kind: str) -> str:
     return f"{domain}:{slug}_{kind}"
 
 
+# Statistic names (English), replaced by the integration's ``common``
+# translations in Home Assistant's language. ``statistic_name_daikin_device``
+# is used when the device name already says "Daikin".
+DAIKIN_STATISTIC_LABELS: dict[str, str] = {
+    "statistic_name": "{device} {kind} (Daikin hourly)",
+    "statistic_name_daikin_device": "{device} {kind} (hourly)",
+    "statistic_kind_energy": "Cooling + heating energy",
+    "statistic_kind_cool": "Cooling energy",
+    "statistic_kind_heat": "Heating energy",
+    "statistic_kind_total": "Total energy",
+    "statistic_kind_group_total": "Total energy of group {group}",
+}
+
+
+def daikin_statistic_name(
+    device_name: str | None,
+    kind: str,
+    labels: dict[str, str] | None = None,
+    *,
+    group: str | None = None,
+) -> str:
+    """Display name of one Daikin hourly series.
+
+    ``"<device> <what it counts> (Daikin hourly)"``: the device name as the
+    user sees it, without saying "Daikin" twice, and without a leading space
+    when the device has no name. In an energy group the total series holds
+    the group's total, so the name says which group.
+    """
+
+    def label(key: str, **values: str) -> str:
+        for text in ((labels or {}).get(key), DAIKIN_STATISTIC_LABELS[key]):
+            if not text:
+                continue
+            try:
+                return text.format(**values)
+            except (IndexError, KeyError, ValueError):
+                continue  # a broken translation: use the English text
+        return ""
+
+    device = (device_name or "").strip()
+    group = (group or "").strip()
+    if kind == "total" and group:
+        what = label("statistic_kind_group_total", group=group)
+    else:
+        what = label(f"statistic_kind_{kind}")
+    template = (
+        "statistic_name_daikin_device"
+        if "daikin" in device.casefold()
+        else "statistic_name"
+    )
+    return " ".join(label(template, device=device, kind=what).split())
+
+
+# Prefix of the unit's hourly arrays by day (0 = today, 1 = yesterday): the
+# only two days it reports hour by hour.
+DAIKIN_DAY_PREFIXES = {0: "curr_day", 1: "prev_1day"}
+
+
+def normalize_24_hours(values: list[int]) -> list[int]:
+    """A Daikin hourly series padded with zeros / truncated to 24 hours."""
+    return (list(values) + [0] * 24)[:24]
+
+
 def daikin_hours_kwh(values: list[int] | None) -> list[float] | None:
     """24 hourly values in kWh from a parsed Daikin series (0.1 kWh units)."""
     if not values:
         return None
-    padded = (list(values) + [0] * 24)[:24]
-    return [v / 10.0 for v in padded]
+    return [v / 10.0 for v in normalize_24_hours(values)]
 
 
 def scale_hourly_profile(
@@ -582,6 +647,41 @@ class DaikinDay:
     hourly_kwh: list[float]
 
 
+def statistic_hour(moment: datetime) -> datetime:
+    """Whole UTC hour at which a local moment is booked in statistics.
+
+    Statistic rows must start on a whole UTC hour (the recorder refuses any
+    other start). In time zones with a half- or quarter-hour offset the moment
+    is rounded up, which keeps every hour inside its own local day: rounding
+    down would book 00:00 at 23:30 or 23:15 of the day before.
+    """
+    utc = moment.astimezone(UTC)
+    hour = utc.replace(minute=0, second=0, microsecond=0)
+    return hour if hour == utc else hour + timedelta(hours=1)
+
+
+def daikin_day_utc_hours(day: DaikinDay) -> list[tuple[datetime, float]]:
+    """``(UTC hour start, kWh)`` of one local day, oldest first.
+
+    Daikin reports one bucket per wall-clock hour. Each bucket is spread
+    evenly over the whole UTC hours it covers: two for the hour repeated when
+    the clocks go back, and none for the hour skipped when they go forward
+    (it then joins the next one). The last share takes the remainder, so the
+    day keeps its total.
+    """
+    hours: dict[datetime, float] = {}
+    for hour, kwh in enumerate((list(day.hourly_kwh) + [0.0] * 24)[:24]):
+        first = statistic_hour(day.day_start + timedelta(hours=hour))
+        end = statistic_hour(day.day_start + timedelta(hours=hour + 1))
+        count = max(1, (end - first) // timedelta(hours=1))
+        share = kwh / count
+        for index in range(count):
+            start = first + timedelta(hours=index)
+            part = share if index < count - 1 else kwh - share * (count - 1)
+            hours[start] = hours.get(start, 0.0) + part
+    return sorted(hours.items())
+
+
 def plan_daikin_rows(
     days: list[DaikinDay], *, anchor_sum: float, now_utc: datetime
 ) -> list[PlannedLtsRow]:
@@ -589,24 +689,18 @@ def plan_daikin_rows(
 
     ``anchor_sum`` is the ``sum`` of the series right before the first day.
     Hours starting after ``now_utc`` are left out; the current hour is
-    included (it grows on every refresh).
+    included (it grows on every refresh). See :func:`daikin_day_utc_hours`
+    for how the local hours map to UTC rows.
     """
     rows: list[PlannedLtsRow] = []
     running = anchor_sum
-    seen: set[datetime] = set()
     for day in sorted(days, key=lambda d: d.day_start):
         state = 0.0
-        for hour, kwh in enumerate((list(day.hourly_kwh) + [0.0] * 24)[:24]):
-            start_utc = (day.day_start + timedelta(hours=hour)).astimezone(UTC)
+        for start_utc, kwh in daikin_day_utc_hours(day):
             if start_utc > now_utc:
                 break
             state += kwh
             running += kwh
-            if start_utc in seen:
-                # DST: two wall-clock hours on one UTC hour; the next row
-                # carries the consumption.
-                continue
-            seen.add(start_utc)
             rows.append(
                 PlannedLtsRow(
                     start=start_utc,
@@ -774,7 +868,12 @@ class DaikinDayGuard:
         return shifted or minute_of_day >= DAIKIN_DAY_ROLLOVER_WAIT_MIN
 
     def mark_written(self, now_local: datetime) -> None:
-        """Remember the local date of the last successful write."""
+        """Remember the local date of the last write decided.
+
+        Marked when the poll queues its snapshot, not when the write ends: it
+        records that the device's days matched ours on that date, which a
+        failed or later write does not change.
+        """
         self.last_write_date = now_local.date()
 
 

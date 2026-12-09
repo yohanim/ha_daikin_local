@@ -8,3 +8,5 @@ voluptuous>=0.15.0
 # Poll-error unit tests use stubs when pydaikin is not installed.
 # Recognizes ``asyncio_mode`` in pyproject.toml (harness tests use async; local tests do not).
 pytest-asyncio>=1.3.0
+# Time zone database for the DST / half-hour zone tests (Windows has none built in).
+tzdata

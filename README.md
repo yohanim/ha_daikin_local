@@ -117,7 +117,7 @@ The Daikin hourly statistics avoid that entirely. For each unit, the integration
 | `daikin_local:<mac>_heat` | heating | heat energy consumption |
 | `daikin_local:<mac>_total` | the unit's daily total (`get_week_power`), spread over the hours like the cooling + heating buckets (of the whole energy group when `energy_group_id` is set); evenly when the unit only drew standby power. In an energy group, written by the adapter that carries the group total ([see below](#multiple-adapters-on-the-same-system-energy-grouping)) | compressor/total energy consumption |
 
-They are named after the device, e.g. *Salon Daikin energy*. The first time a series is written, it gets a copy of its sensor's whole hourly history (everything before yesterday), so it has no gap and switching the Energy dashboard to it keeps all past days. If that history stops before yesterday, the missing days are estimated (see *Good to know*). On a brand-new installation, without any history, the series starts about a week back: the unit still knows each day's total, and those days are shaped like yesterday as the unit reports it. The sensors and their own statistics are not touched.
+They are named after the device as shown on its device page (your own name for it when you renamed it), in Home Assistant's language, e.g. *Salon Cooling energy (Daikin hourly)* or *Salon Énergie froid (horaire Daikin)*. "Daikin" is not repeated when the device name already contains it, and in an energy group the total series says it holds the group's total (*Salon Total energy of group PAC_1 (Daikin hourly)*). A renamed device or a new language shows up within about an hour (at the next new hour written). The first time a series is written, it gets a copy of its sensor's whole hourly history (everything before yesterday), so it has no gap and switching the Energy dashboard to it keeps all past days. If that history stops before yesterday, the missing days are estimated (see *Good to know*). On a brand-new installation, without any history, the series starts about a week back: the unit still knows each day's total, and those days are shaped like yesterday as the unit reports it. The sensors and their own statistics are not touched.
 
 The option **Daikin hourly statistics for the Energy dashboard** (on by default) controls this, per device.
 
@@ -128,7 +128,7 @@ The option **Daikin hourly statistics for the Energy dashboard** (on by default)
 3. **Switch.** Use one of these three methods:
    - **Settings → Repairs**: *Switch the Energy dashboard to Daikin hourly statistics* appears while the Energy dashboard still uses Daikin sensors. Select it, then **Submit**.
    - **Action**: run `daikin_local.switch_energy_dashboard` from **Developer tools → Actions**. With `dry_run: true` it only shows what would change, in the action response.
-   - **By hand**: in **Settings → Dashboards → Energy → Individual devices**, edit each Daikin device and pick the *… Daikin energy* statistic instead of the sensor.
+   - **By hand**: in **Settings → Dashboards → Energy → Individual devices**, edit each Daikin device and pick the *… (Daikin hourly)* statistic instead of the sensor.
 
    The automatic methods replace each Daikin sensor by its series in **individual devices** only, keep the order, the display name (the sensor's name) and the "included in" relationships, and do not duplicate a device already listed. A Daikin sensor used as a *grid* source, in another dashboard or in an automation is left as is.
 4. **Check** the Energy dashboard for today. Hours from yesterday on come from the unit, and there is no spike at the top of the hour.
@@ -140,6 +140,9 @@ The option **Daikin hourly statistics for the Energy dashboard** (on by default)
 - **Hourly granularity.** The series have no 5-minute statistics, which is fine for the Energy dashboard. Live power and short-term graphs keep using the sensors.
 - **Home Assistant down for more than a day.** The unit keeps only yesterday and today hour by hour, but its daily totals for about a week. When Home Assistant comes back, the hours it missed within that week are estimated. Each day gets the unit's real total; the energy, cooling and heating series get their usual share of it. The hours follow the same weekday over the previous four weeks (any recent day when there is none). Without any past day to compare with, the total is shared evenly instead (all of it for energy, half each for cooling and heating, divided between the adapters of a group) and spread evenly over the hours, so the real consumption is never lost. Days older than a week stay empty. The log says how many hours were estimated.
 - **Around midnight.** Nothing is written from 23:50 to 00:10. On a new day, nothing is written until the unit has actually moved on to its own new day (at the latest 01:00). This keeps a few minutes of clock difference from putting a day's data on the wrong date.
+- **Clock changes.** When the clocks go back, the unit puts the repeated hour (02:00-03:00 in Europe) in one bucket: it is split evenly over the two real hours. When they go forward, the skipped hour joins the next one. The day's total is unchanged.
+- **Time zones with a half- or quarter-hour offset** (India, Nepal, Iran, central Australia…). Statistics start on whole UTC hours, so each local hour is booked on the next whole UTC hour (00:00-01:00 at 00:30 in India), which keeps every hour on its own day.
+- **In the background.** The unit's data is read during the refresh, and written to the recorder right after, without holding up the refresh. The first write, which copies the sensor's whole history, can take a few seconds. It never runs at the same time as a history correction of the same unit: while the hourly auto history sync still runs (Energy dashboard not switched yet), the refresh waits for the write to finish.
 - **Disk use.** Each series holds one row per hour, like its sensor (about 1 MB per series and year of history).
 
 ### Multiple adapters on the same system (energy grouping)
@@ -163,9 +166,10 @@ There are **two complementary ways** to correct history:
 
 1. **Manual services (recommended starting point)**  
    When Daikin posts late hourly data, run:
-   - **`daikin_local.sync_history`** — detailed sensors (energy / cool / heat).  
-     Parameter: `days_ago` — `0` = today only, `1` = yesterday then today.
+   - **`daikin_local.sync_history`** — detailed sensors (energy / cool / heat).
    - **`daikin_local.sync_total_history`** — total-energy sensor only (optional `entity_id`).
+
+   Both correct the hours of the window below (`history_skip_extra_hours` / `history_hours_to_correct`, which a call can override), across midnight if needed. The old `days_ago` parameter has no effect any more; automations that still pass it keep working.
 
 2. **Automatic sync integrated with polling**  
    If you enable **Options → Auto history sync**:

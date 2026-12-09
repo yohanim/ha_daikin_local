@@ -73,10 +73,6 @@
       "name": "Sync energy history",
       "description": "Corrects energy statistics using historical data from the Daikin unit (Today and Yesterday).",
       "fields": {
-        "days_ago": {
-          "name": "Days ago",
-          "description": "Number of days back to sync (0 for Today, 1 for Yesterday)."
-        },
         "entity_id": {
           "name": "Target sensor (optional)",
           "description": "If set, only the config entry that owns this entity runs the service (faster than scanning every device)."
@@ -99,10 +95,6 @@
       "name": "Sync total energy history",
       "description": "Corrects the total/compressor energy history (use sparingly).",
       "fields": {
-        "days_ago": {
-          "name": "Days ago",
-          "description": "0 = today only, 1 = yesterday and today."
-        },
         "entity_id": {
           "name": "Target total sensor (optional)",
           "description": "Limit the fix to one total-energy entity."
@@ -175,6 +167,15 @@
         }
       }
     }
+  },
+  "common": {
+    "statistic_name": "{device} {kind} (Daikin hourly)",
+    "statistic_name_daikin_device": "{device} {kind} (hourly)",
+    "statistic_kind_energy": "Cooling + heating energy",
+    "statistic_kind_cool": "Cooling energy",
+    "statistic_kind_heat": "Heating energy",
+    "statistic_kind_total": "Total energy",
+    "statistic_kind_group_total": "Total energy of group {group}"
   },
   "entity": {
     "binary_sensor": {

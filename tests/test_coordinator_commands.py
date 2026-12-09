@@ -145,7 +145,6 @@ def test_history_sync_window_empty_when_nothing_to_correct() -> None:
 
     recent_hours_by_date, days_to_sync, hours_to_correct = (
         coordinator._history_sync_window(
-            days_ago=0,
             history_skip_extra_hours=0,
             history_hours_to_correct=0,
         )
@@ -168,7 +167,6 @@ def test_history_sync_window_today_only() -> None:
     with p_now, p_today:
         recent_hours_by_date, days_to_sync, hours_to_correct = (
             coordinator._history_sync_window(
-                days_ago=0,
                 history_skip_extra_hours=None,
                 history_hours_to_correct=None,
             )
@@ -191,7 +189,6 @@ def test_history_sync_window_yesterday_only_crosses_midnight() -> None:
     with p_now, p_today:
         recent_hours_by_date, days_to_sync, hours_to_correct = (
             coordinator._history_sync_window(
-                days_ago=0,
                 history_skip_extra_hours=None,
                 history_hours_to_correct=None,
             )
@@ -214,7 +211,6 @@ def test_history_sync_window_spans_today_and_yesterday() -> None:
     with p_now, p_today:
         recent_hours_by_date, days_to_sync, hours_to_correct = (
             coordinator._history_sync_window(
-                days_ago=0,
                 history_skip_extra_hours=0,
                 history_hours_to_correct=2,
             )
@@ -226,51 +222,3 @@ def test_history_sync_window_spans_today_and_yesterday() -> None:
     }
     assert days_to_sync == [0, 1]
     assert hours_to_correct == 2
-
-
-@pytest.mark.parametrize(("days_ago", "expected"), [(0, [0]), (1, [0, 1])])
-def test_history_sync_window_falls_back_when_dates_are_unmatched(
-    days_ago: int, expected: list[int]
-) -> None:
-    """Defensive fallback: if the computed window doesn't land on today/yesterday
-    relative to ``start_of_local_day`` (e.g. an inconsistent clock read), fall back
-    to the pre-existing ``days_ago``-based day selection instead of syncing nothing.
-    """
-    mod = _coordinator_module()
-    coordinator = _make_history_coordinator(mod)
-
-    p_now, p_today = _patched_now(
-        mod,
-        utcnow=datetime(2026, 5, 10, 10, 0, tzinfo=UTC),
-        today_start=datetime(2026, 5, 20, 0, 0, tzinfo=UTC),
-    )
-    with p_now, p_today:
-        recent_hours_by_date, days_to_sync, _hours_to_correct = (
-            coordinator._history_sync_window(
-                days_ago=days_ago,
-                history_skip_extra_hours=None,
-                history_hours_to_correct=None,
-            )
-        )
-
-    assert recent_hours_by_date  # non-empty, but not on today/yesterday
-    assert days_to_sync == expected
-
-
-# ---------------------------------------------------------------------------
-# _normalize_24_hours (previously duplicated in both history sync methods)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("values", "expected"),
-    [
-        ([], [0] * 24),
-        ([1, 2, 3], [1, 2, 3] + [0] * 21),
-        (list(range(24)), list(range(24))),
-        (list(range(30)), list(range(24))),
-    ],
-)
-def test_normalize_24_hours(values: list[int], expected: list[int]) -> None:
-    mod = _coordinator_module()
-    assert mod._normalize_24_hours(values) == expected

@@ -18,22 +18,23 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import (
     ATTR_TOTAL_ENERGY_TODAY,
-    CONF_ENERGY_GROUP_ID,
-    CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER,
     CONF_HISTORY_HOURS_TO_CORRECT,
     CONF_HISTORY_SKIP_EXTRA_HOURS,
     CONF_INSERT_MISSING,
     DOMAIN,
 )
 from .entity import async_execute_daikin_command
-from .external_statistics import async_switch_energy_dashboard
-from .pure import (
-    ATTR_DAYS_AGO,
-    ATTR_ENTITY_ID,
-    build_service_schema,
+from .external_statistics import (
+    async_switch_energy_dashboard,
+    loaded_entries,
+    sensor_enabled,
 )
 from .pure import (
-    group_has_master as _group_has_master,
+    ATTR_ENTITY_ID,
+    build_service_schema,
+    energy_group,
+    group_has_master,
+    is_group_master,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -77,15 +78,6 @@ SET_BRP084_OPTIONS_SCHEMA = vol.Schema(
 )
 
 
-def _loaded_config_entries(hass: HomeAssistant) -> list[ConfigEntry]:
-    """Config entries for this integration that have a running coordinator."""
-    return [
-        e
-        for e in hass.config_entries.async_entries(DOMAIN)
-        if getattr(e, "runtime_data", None)
-    ]
-
-
 def _entries_for_entity_target(
     hass: HomeAssistant, target_entity_id: str | None
 ) -> list[ConfigEntry]:
@@ -96,9 +88,8 @@ def _entries_for_entity_target(
     passed into ``async_sync_history`` / ``async_sync_total_history`` so the
     coordinator can limit which sensor entity IDs are corrected inside that entry.
     """
-    loaded = _loaded_config_entries(hass)
     if not target_entity_id:
-        return loaded
+        return loaded_entries(hass)
     ent_reg = er.async_get(hass)
     reg = ent_reg.async_get(target_entity_id)
     if reg is None:
@@ -133,21 +124,32 @@ def _entries_for_entity_target(
     return [entry]
 
 
-def _total_energy_sensor_enabled(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """True if the compressor total-energy-today sensor exists and is enabled."""
-    runtime = getattr(entry, "runtime_data", None)
-    if runtime is None or not hasattr(runtime, "device"):
-        return False
-    mac = runtime.device.mac
-    unique_id = f"{mac}-{ATTR_TOTAL_ENERGY_TODAY}"
-    ent_reg = er.async_get(hass)
-    eid = ent_reg.async_get_entity_id("sensor", DOMAIN, unique_id)
-    if not eid:
-        return False
-    reg = ent_reg.async_get(eid)
-    if reg is None:
-        return False
-    return reg.disabled_by is None
+def _history_sync_kwargs(call: ServiceCall) -> dict[str, Any]:
+    """Arguments of a history sync service for the coordinator.
+
+    (``days_ago`` is still accepted for older automations but has no effect:
+    the hours corrected come from the hour window.)
+    """
+    return {
+        "target_entity_id": call.data.get(ATTR_ENTITY_ID),
+        "insert_missing": call.data.get(CONF_INSERT_MISSING),
+        "history_skip_extra_hours": call.data.get(CONF_HISTORY_SKIP_EXTRA_HOURS),
+        "history_hours_to_correct": call.data.get(CONF_HISTORY_HOURS_TO_CORRECT),
+    }
+
+
+def _runs_total_history(
+    hass: HomeAssistant, entries: list[ConfigEntry], entry: ConfigEntry
+) -> bool:
+    """Whether a total history sync of every adapter corrects this one.
+
+    In an energy group with a master, only the master does (they all report
+    the same total); otherwise every adapter whose total sensor is enabled.
+    """
+    group = energy_group(entry)
+    if group and group_has_master(entries, group):
+        return is_group_master(entry)
+    return sensor_enabled(hass, entry.runtime_data.device.mac, ATTR_TOTAL_ENERGY_TODAY)
 
 
 async def async_setup_services(hass: HomeAssistant) -> None:
@@ -155,21 +157,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def async_sync_history(call: ServiceCall) -> None:
         """Sync history for all or specific Daikin devices."""
-        days_ago = call.data.get(ATTR_DAYS_AGO, 0)
-        target_entity_id = call.data.get(ATTR_ENTITY_ID)
-        insert_missing = call.data.get(CONF_INSERT_MISSING, None)
-        history_skip_extra_hours = call.data.get(CONF_HISTORY_SKIP_EXTRA_HOURS, None)
-        history_hours_to_correct = call.data.get(CONF_HISTORY_HOURS_TO_CORRECT, None)
-
-        for entry in _entries_for_entity_target(hass, target_entity_id):
-            coordinator = entry.runtime_data
-            await coordinator.async_sync_history(
-                days_ago=days_ago,
-                target_entity_id=target_entity_id,
-                insert_missing=insert_missing,
-                history_skip_extra_hours=history_skip_extra_hours,
-                history_hours_to_correct=history_hours_to_correct,
-            )
+        kwargs = _history_sync_kwargs(call)
+        for entry in _entries_for_entity_target(hass, kwargs["target_entity_id"]):
+            await entry.runtime_data.async_sync_history(**kwargs)
 
     hass.services.async_register(
         DOMAIN,
@@ -180,52 +170,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def async_sync_total_history(call: ServiceCall) -> None:
         """Sync only the Daikin total/compressor energy history."""
-        days_ago = call.data.get(ATTR_DAYS_AGO, 0)
-        target_entity_id = call.data.get(ATTR_ENTITY_ID)
-        insert_missing = call.data.get(CONF_INSERT_MISSING, None)
-        history_skip_extra_hours = call.data.get(CONF_HISTORY_SKIP_EXTRA_HOURS, None)
-        history_hours_to_correct = call.data.get(CONF_HISTORY_HOURS_TO_CORRECT, None)
-
-        if target_entity_id:
-            entries = _entries_for_entity_target(hass, target_entity_id)
-        else:
-            entries = _loaded_config_entries(hass)
-
-        if target_entity_id:
-            for entry in entries:
-                coordinator = entry.runtime_data
-                await coordinator.async_sync_total_history(
-                    days_ago=days_ago,
-                    target_entity_id=target_entity_id,
-                    insert_missing=insert_missing,
-                    history_skip_extra_hours=history_skip_extra_hours,
-                    history_hours_to_correct=history_hours_to_correct,
-                )
-            return
-
+        kwargs = _history_sync_kwargs(call)
+        entries = _entries_for_entity_target(hass, kwargs["target_entity_id"])
         for entry in entries:
-            group = (entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip()
-            is_master = bool(
-                entry.options.get(CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False)
-            )
-
-            if group:
-                if _group_has_master(entries, group):
-                    if not is_master:
-                        continue
-                elif not _total_energy_sensor_enabled(hass, entry):
-                    continue
-            elif not _total_energy_sensor_enabled(hass, entry):
-                continue
-
-            coordinator = entry.runtime_data
-            await coordinator.async_sync_total_history(
-                days_ago=days_ago,
-                target_entity_id=target_entity_id,
-                insert_missing=insert_missing,
-                history_skip_extra_hours=history_skip_extra_hours,
-                history_hours_to_correct=history_hours_to_correct,
-            )
+            # With an entity_id, that sensor's adapter only, whatever its group.
+            if kwargs["target_entity_id"] or _runs_total_history(hass, entries, entry):
+                await entry.runtime_data.async_sync_total_history(**kwargs)
 
     hass.services.async_register(
         DOMAIN,

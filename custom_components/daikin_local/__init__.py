@@ -35,6 +35,7 @@ from .const import (
 )
 from .coordinator import DaikinConfigEntry, DaikinCoordinator
 from .issues import async_delete_unreachable_issue
+from .pure import connection_timeout_sec
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -119,7 +120,8 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
         hass.config_entries.async_update_entry(entry, options=options, version=3)
 
-    # v3 -> v4: remove obsolete history_sync_minutes_after_hour (auto history uses polling only)
+    # v3 -> v4: remove obsolete history_sync_minutes_after_hour (auto history
+    # follows polling only)
     if entry.version == 3:
         options = dict(entry.options)
         options.pop("history_sync_minutes_after_hour", None)
@@ -182,12 +184,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DaikinConfigEntry) -> No
 
     session = async_get_clientsession(hass)
     host = conf[CONF_HOST]
-    # HTTP request timeout: options override data (same as coordinator).
-    connection_timeout = (
-        entry.options.get(CONF_CONNECTION_TIMEOUT)
-        or conf.get(CONF_CONNECTION_TIMEOUT)
-        or TIMEOUT_SEC
-    )
+    connection_timeout = connection_timeout_sec(conf, entry.options)
     try:
         async with asyncio.timeout(connection_timeout):
             device: Appliance = await DaikinFactory(host, session)
@@ -211,7 +208,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DaikinConfigEntry) -> No
         _LOGGER.debug("Daikin API error setting up %s: %s", host, err)
         raise ConfigEntryNotReady from err
 
-    # Populate entry flags so OptionsFlow can show relevant fields without requiring reconfigure.
+    # Keep the entry flags current: the options form shows fields based on them.
     is_brp069 = isinstance(device, DaikinBRP069)
     supports_energy = bool(getattr(device, "support_energy_consumption", False))
     if (
@@ -226,7 +223,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: DaikinConfigEntry) -> No
                 KEY_SUPPORTS_ENERGY: supports_energy,
             },
         )
-        conf = entry.data
 
     coordinator = DaikinCoordinator(hass, entry, device)
 
@@ -305,7 +301,7 @@ def _remove_obsolete_history_error_sensor_entities(
         if entity.domain != "sensor" or entity.platform != DOMAIN:
             continue
         uid = entity.unique_id or ""
-        if not any(uid.endswith(sfx) for sfx in _OBSOLETE_HISTORY_ERROR_UNIQUE_ID_SUFFIXES):
+        if not uid.endswith(_OBSOLETE_HISTORY_ERROR_UNIQUE_ID_SUFFIXES):
             continue
         _LOGGER.info(
             "Removing obsolete diagnostic entity %s (unique_id=%s)",

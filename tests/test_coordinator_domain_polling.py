@@ -63,7 +63,9 @@ def _make_brp069_coordinator(
     coordinator.name = "test-ac"
     coordinator.data = None
     coordinator.hass = SimpleNamespace()
-    coordinator.config_entry = SimpleNamespace(data={}, options={})
+    coordinator.config_entry = SimpleNamespace(
+        data={}, options={"daikin_hourly_statistics": False}
+    )
     coordinator._pydaikin_communication_lock = mod.asyncio.Lock()
     coordinator._brp069_state_interval_s = _STATE_INTERVAL
     coordinator._brp069_energy_interval_s = _ENERGY_INTERVAL
@@ -76,7 +78,6 @@ def _make_brp069_coordinator(
     coordinator._last_power = 0
     coordinator._daily_counters = {}
     coordinator._daily_counters_date = None
-    coordinator._daikin_stats = None
     coordinator._total_power_enabled_cached = False
     coordinator._total_power_enabled_checked_mono = _NOW_MONO
     coordinator._last_state_domain_response_sec = None

@@ -2,17 +2,6 @@ sync_history:
   name: Sync energy history
   description: Corrects energy statistics using historical data from the Daikin unit (Today and Yesterday).
   fields:
-    days_ago:
-      name: Days ago
-      description: Number of days back to sync (0 for Today, 1 for Yesterday).
-      example: 0
-      default: 0
-      required: false
-      selector:
-        number:
-          min: 0
-          max: 1
-          mode: box
     entity_id:
       name: Target sensor (optional)
       description: If set, only the config entry that owns this entity runs the service (must belong to this integration).
@@ -47,17 +36,6 @@ sync_total_history:
   name: Sync total energy history
   description: Corrects the smoothed total/compressor energy history from the Daikin unit (targeted fix, use rarely).
   fields:
-    days_ago:
-      name: Days ago
-      description: Number of days back to sync (0 for Today, 1 for Yesterday).
-      example: 0
-      default: 0
-      required: false
-      selector:
-        number:
-          min: 0
-          max: 1
-          mode: box
     entity_id:
       name: Target total entity
       description: Optional sensor entity_id to target a single total/compressor sensor.

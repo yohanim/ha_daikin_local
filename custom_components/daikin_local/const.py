@@ -56,6 +56,8 @@ CONF_DAIKIN_HOURLY_STATISTICS = "daikin_hourly_statistics"
 # - energy domain: consumption totals and arrays (day/week power endpoints)
 CONF_POLL_INTERVAL_STATE_SEC = "poll_interval_state_sec"
 CONF_POLL_INTERVAL_ENERGY_SEC = "poll_interval_energy_sec"
+DEFAULT_POLL_INTERVAL_STATE_SEC = 900
+DEFAULT_POLL_INTERVAL_ENERGY_SEC = 90
 
 # Group ID used to aggregate totals across multiple adapters (e.g. two BRP069 on same system).
 CONF_ENERGY_GROUP_ID = "energy_group_id"

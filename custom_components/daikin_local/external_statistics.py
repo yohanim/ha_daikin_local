@@ -13,7 +13,6 @@ dashboard to it keeps the whole history.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -24,6 +23,7 @@ from homeassistant.components import recorder
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
@@ -33,22 +33,27 @@ from .const import (
     ATTR_ENERGY_TODAY,
     ATTR_HEAT_ENERGY,
     ATTR_TOTAL_ENERGY_TODAY,
-    CONF_ENERGY_GROUP_ID,
-    CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER,
     DOMAIN,
 )
 from .pure import (
+    DAIKIN_DAY_PREFIXES,
     DAIKIN_GAP_REFERENCE_DAYS,
     DaikinDay,
     DaikinDayGuard,
     GapReferenceDay,
     GapTarget,
+    PlannedLtsRow,
     changed_rows,
     daikin_hours_kwh,
     daikin_statistic_id,
+    daikin_statistic_name,
+    energy_group,
     estimate_gap_days,
+    is_group_master,
+    normalize_24_hours,
     plan_daikin_rows,
     scale_hourly_profile,
+    statistic_hour,
     swap_device_consumption_stats,
 )
 from .utils import parse_daikin_list
@@ -72,12 +77,13 @@ _SWITCH_ISSUE_CHECKED_KEY = f"{DOMAIN}_switch_issue_checked"
 # existing before the recorder has committed them.
 _QUEUED_IDS_KEY = f"{DOMAIN}_queued_statistic_ids"
 
-# Series kind -> (sensor key whose history seeds it, display label).
-SERIES_SOURCES: dict[str, tuple[str, str]] = {
-    "energy": (ATTR_ENERGY_TODAY, "Daikin energy"),
-    "cool": (ATTR_COOL_ENERGY, "Daikin cooling energy"),
-    "heat": (ATTR_HEAT_ENERGY, "Daikin heating energy"),
-    "total": (ATTR_TOTAL_ENERGY_TODAY, "Daikin total energy"),
+# Series kind -> sensor key whose history seeds it (names: see
+# ``daikin_statistic_name``).
+SERIES_SOURCES: dict[str, str] = {
+    "energy": ATTR_ENERGY_TODAY,
+    "cool": ATTR_COOL_ENERGY,
+    "heat": ATTR_HEAT_ENERGY,
+    "total": ATTR_TOTAL_ENERGY_TODAY,
 }
 
 
@@ -110,7 +116,8 @@ class DaikinSeries:
     gap_fill: DaikinGapFill | None = None
 
 
-def _row_start(row: dict[str, Any]) -> datetime | None:
+def row_start(row: dict[str, Any]) -> datetime | None:
+    """UTC start of a row read from the recorder (a timestamp in recent cores)."""
     start = row.get("start")
     if start is None:
         return None
@@ -119,12 +126,27 @@ def _row_start(row: dict[str, Any]) -> datetime | None:
     return dt_util.as_utc(start)
 
 
+def statistic_data(rows: list[PlannedLtsRow]) -> list[Any]:
+    """Planned hourly rows as recorder ``StatisticData``."""
+    from homeassistant.components.recorder.models import StatisticData
+
+    return [
+        StatisticData(
+            start=row.start, state=row.state, sum=row.sum, last_reset=row.last_reset
+        )
+        for row in rows
+    ]
+
+
 def recorder_ready(hass: HomeAssistant) -> bool:
     """True when the recorder (and its statistics API) is running."""
     return "recorder" in hass.config.components
 
 
-def _metadata(statistic_id: str, name: str) -> Any:
+def statistic_metadata(
+    statistic_id: str, name: str | None, *, source: str = DOMAIN
+) -> Any:
+    """Metadata of an hourly kWh counter (``source``: ours, or "recorder")."""
     from homeassistant.components.recorder.models import (
         StatisticMeanType,
         StatisticMetaData,
@@ -134,7 +156,7 @@ def _metadata(statistic_id: str, name: str) -> Any:
         mean_type=StatisticMeanType.NONE,
         has_sum=True,
         name=name,
-        source=DOMAIN,
+        source=source,
         statistic_id=statistic_id,
         unit_class="energy",
         unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
@@ -142,7 +164,11 @@ def _metadata(statistic_id: str, name: str) -> Any:
 
 
 class DaikinStatisticsWriter:
-    """Writes the Daikin hourly series of one adapter."""
+    """Writes the Daikin hourly series of one adapter.
+
+    Writes must not overlap (the coordinator runs them one at a time, see
+    ``DaikinCoordinator._async_write_pending_daikin_statistics``).
+    """
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize the writer."""
@@ -151,52 +177,35 @@ class DaikinStatisticsWriter:
         self._anchors: dict[str, tuple[datetime, float]] = {}
         # statistic_id -> {row start: (sum, state)} last written
         self._written: dict[str, dict[datetime, tuple[float, float]]] = {}
-        self._lock = asyncio.Lock()
 
     async def async_write(
         self, series: list[DaikinSeries], *, now_utc: datetime | None = None
     ) -> int:
         """Write every series; return the number of hourly rows sent."""
         from homeassistant.components.recorder.statistics import (
-            StatisticData,
             async_add_external_statistics,
         )
 
         now_utc = now_utc or dt_util.utcnow()
         sent = 0
-        async with self._lock:
-            for item in series:
-                if not item.days:
-                    continue
-                window_start = dt_util.as_utc(item.days[0].day_start)
-                metadata = _metadata(item.statistic_id, item.name)
-                anchor = await self._async_anchor(item, window_start, metadata)
-                rows = plan_daikin_rows(item.days, anchor_sum=anchor, now_utc=now_utc)
-                written = self._written.setdefault(item.statistic_id, {})
-                for start in [s for s in written if s < window_start]:
-                    del written[start]
-                todo = changed_rows(rows, written)
-                if not todo:
-                    continue
-                async_add_external_statistics(
-                    self._hass,
-                    metadata,
-                    [
-                        StatisticData(
-                            start=row.start,
-                            state=row.state,
-                            sum=row.sum,
-                            last_reset=row.last_reset,
-                        )
-                        for row in todo
-                    ],
-                )
-                self._hass.data.setdefault(_QUEUED_IDS_KEY, set()).add(
-                    item.statistic_id
-                )
-                for row in todo:
-                    written[row.start] = (row.sum, row.state)
-                sent += len(todo)
+        for item in series:
+            if not item.days:
+                continue
+            window_start = statistic_hour(item.days[0].day_start)
+            metadata = statistic_metadata(item.statistic_id, item.name)
+            anchor = await self._async_anchor(item, window_start, metadata)
+            rows = plan_daikin_rows(item.days, anchor_sum=anchor, now_utc=now_utc)
+            written = self._written.setdefault(item.statistic_id, {})
+            for start in [s for s in written if s < window_start]:
+                del written[start]
+            todo = changed_rows(rows, written)
+            if not todo:
+                continue
+            async_add_external_statistics(self._hass, metadata, statistic_data(todo))
+            self._hass.data.setdefault(_QUEUED_IDS_KEY, set()).add(item.statistic_id)
+            for row in todo:
+                written[row.start] = (row.sum, row.state)
+            sent += len(todo)
         return sent
 
     async def _async_anchor(
@@ -209,38 +218,23 @@ class DaikinStatisticsWriter:
         cached = self._anchors.get(item.statistic_id)
         if cached is not None and cached[0] == window_start:
             return cached[1]
-        from homeassistant.components.recorder.statistics import (
-            get_last_statistics,
-            statistics_during_period,
-        )
+        from homeassistant.components.recorder.statistics import get_last_statistics
 
-        instance = recorder.get_instance(self._hass)
         anchor: float | None = None
         # Hourly rows strictly before the window: normally the day before; a
         # longer look back only after a long Home Assistant downtime.
         for lookback in _ANCHOR_LOOKBACKS:
-            before = await instance.async_add_executor_job(
-                statistics_during_period,
-                self._hass,
-                window_start - lookback,
-                window_start - timedelta(seconds=1),
-                {item.statistic_id},
-                "hour",
-                _UNITS,
-                {"sum"},
+            sums = await self._async_hourly_sums(
+                item.statistic_id, window_start - lookback, window_start
             )
-            found = [
-                (start, float(row["sum"]))
-                for row in before.get(item.statistic_id) or []
-                if row.get("sum") is not None and (start := _row_start(row))
-            ]
-            if found:
+            if sums:
+                last_start = max(sums)
                 anchor = await self._async_fill_gap(
-                    item, metadata, window_start, *found[-1]
+                    item, metadata, window_start, last_start, sums[last_start]
                 )
                 break
         if anchor is None:
-            last = await instance.async_add_executor_job(
+            last = await recorder.get_instance(self._hass).async_add_executor_job(
                 get_last_statistics,
                 self._hass,
                 1,
@@ -278,7 +272,7 @@ class DaikinStatisticsWriter:
             statistics_during_period,
             self._hass,
             start,
-            end - timedelta(seconds=1),
+            end,
             {statistic_id},
             "hour",
             _UNITS,
@@ -287,7 +281,7 @@ class DaikinStatisticsWriter:
         return {
             start_: float(row["sum"])
             for row in rows.get(statistic_id) or []
-            if row.get("sum") is not None and (start_ := _row_start(row))
+            if row.get("sum") is not None and (start_ := row_start(row))
         }
 
     async def _async_fill_gap(
@@ -310,7 +304,6 @@ class DaikinStatisticsWriter:
         past hours when they are not committed yet (just copied).
         """
         from homeassistant.components.recorder.statistics import (
-            StatisticData,
             async_add_external_statistics,
         )
 
@@ -318,17 +311,18 @@ class DaikinStatisticsWriter:
         if fill is None or not fill.daily_totals:
             return last_sum
         if last_start is None:
-            first_missing = dt_util.as_utc(
+            first_missing = statistic_hour(
                 dt_util.start_of_local_day(min(fill.daily_totals))
             )
         else:
             first_missing = last_start + timedelta(hours=1)
         if first_missing >= window_start:
             return last_sum
+        # Rows are booked on the next whole UTC hour (statistic_hour), which
+        # stays inside the local day of the hour they hold.
         first_day = dt_util.start_of_local_day(dt_util.as_local(first_missing))
-        ref_start = dt_util.as_utc(first_day) - timedelta(
-            days=DAIKIN_GAP_REFERENCE_DAYS, hours=1
-        )
+        first_day_utc = statistic_hour(first_day)
+        ref_start = first_day_utc - timedelta(days=DAIKIN_GAP_REFERENCE_DAYS, hours=1)
         is_total = fill.total_statistic_id == item.statistic_id
         sums: dict[datetime, float] = {}
         if last_start is not None:
@@ -338,25 +332,25 @@ class DaikinStatisticsWriter:
         totals = sums
         if not is_total and sums:
             totals = await self._async_hourly_sums(
-                fill.total_statistic_id, ref_start, dt_util.as_utc(first_day)
+                fill.total_statistic_id, ref_start, first_day_utc
             )
             if not totals and fill.total_seed_entity_id:
                 totals = await self._async_hourly_sums(
-                    fill.total_seed_entity_id, ref_start, dt_util.as_utc(first_day)
+                    fill.total_seed_entity_id, ref_start, first_day_utc
                 )
         references = _reference_days(sums, totals, first_day) or list(fill.recent)
 
         targets: list[GapTarget] = []
         partial_before: float | None = None
         day = first_day
-        while day < window_start:
+        while (day_utc := statistic_hour(day)) < window_start:
             next_day = dt_util.start_of_local_day(day + timedelta(hours=36))
             total = fill.daily_totals.get(day.date())
-            if day == first_day and first_missing > dt_util.as_utc(day):
+            if day == first_day and first_missing > day_utc:
                 # Partly recorded: only what is left of the day is missing.
-                before = sums.get(dt_util.as_utc(day) - timedelta(hours=1))
+                before = sums.get(day_utc - timedelta(hours=1))
                 if total is not None and before is not None:
-                    known = (first_missing - dt_util.as_utc(day)) // timedelta(hours=1)
+                    known = (first_missing - day_utc) // timedelta(hours=1)
                     targets.append(GapTarget(day, total, known, last_sum - before))
                     partial_before = before
             elif total is not None:
@@ -383,19 +377,7 @@ class DaikinStatisticsWriter:
         ]
         if not rows:
             return last_sum
-        async_add_external_statistics(
-            self._hass,
-            metadata,
-            [
-                StatisticData(
-                    start=row.start,
-                    state=row.state,
-                    sum=row.sum,
-                    last_reset=row.last_reset,
-                )
-                for row in rows
-            ],
-        )
+        async_add_external_statistics(self._hass, metadata, statistic_data(rows))
         _LOGGER.info(
             "[energy/statistics] %s: estimated %s missed hours (%.2f kWh) from "
             "Daikin's daily totals and equivalent days",
@@ -412,8 +394,8 @@ class DaikinStatisticsWriter:
 
         Returns the last copied hour's sum and start (0 and None without any).
         """
+        from homeassistant.components.recorder.models import StatisticData
         from homeassistant.components.recorder.statistics import (
-            StatisticData,
             async_add_external_statistics,
             statistics_during_period,
         )
@@ -428,7 +410,7 @@ class DaikinStatisticsWriter:
             statistics_during_period,
             self._hass,
             window_start - _HISTORY_LOOKBACK,
-            window_start - timedelta(seconds=1),
+            window_start,
             {item.seed_entity_id},
             "hour",
             _UNITS,
@@ -437,12 +419,9 @@ class DaikinStatisticsWriter:
         seed: list[Any] = []
         for row in history.get(item.seed_entity_id) or []:
             row_sum = row.get("sum")
-            start = row.get("start")
-            if row_sum is None or start is None:
+            if row_sum is None or (start := row_start(row)) is None:
                 continue
-            if not isinstance(start, datetime):
-                start = dt_util.utc_from_timestamp(float(start))
-            data = StatisticData(start=dt_util.as_utc(start), sum=float(row_sum))
+            data = StatisticData(start=start, sum=float(row_sum))
             if row.get("state") is not None:
                 data["state"] = float(row["state"])
             seed.append(data)
@@ -471,7 +450,7 @@ def _reference_days(
     """
 
     def hours(table: dict[datetime, float], day: datetime) -> list[float] | None:
-        start = dt_util.as_utc(day)
+        start = statistic_hour(day)
         prev = table.get(start - timedelta(hours=1))
         out = []
         for h in range(24):
@@ -514,9 +493,7 @@ async def async_existing_statistic_ids(
     queued = statistic_ids & hass.data.get(_QUEUED_IDS_KEY, set())
     if queued == statistic_ids:
         return queued
-    from homeassistant.components.recorder.statistics import (
-        get_metadata,
-    )
+    from homeassistant.components.recorder.statistics import get_metadata
 
     found = await recorder.get_instance(hass).async_add_executor_job(
         lambda: get_metadata(hass, statistic_ids=statistic_ids)
@@ -526,9 +503,7 @@ async def async_existing_statistic_ids(
 
 async def _async_dashboard_stat_ids(hass: HomeAssistant) -> set[str]:
     """Statistic ids of the Energy dashboard's individual devices."""
-    from homeassistant.components.energy.data import (
-        async_get_manager,
-    )
+    from homeassistant.components.energy.data import async_get_manager
 
     prefs = (await async_get_manager(hass)).data or {}
     return {
@@ -548,7 +523,8 @@ async def async_energy_dashboard_uses_series(hass: HomeAssistant, mac: str) -> b
     return bool(ids & await _async_dashboard_stat_ids(hass))
 
 
-def _entry_mac(entry: ConfigEntry) -> str | None:
+def entry_mac(entry: ConfigEntry) -> str | None:
+    """MAC of an entry's adapter (its unique id while it is not loaded)."""
     device = getattr(getattr(entry, "runtime_data", None), "device", None)
     return getattr(device, "mac", None) or entry.unique_id
 
@@ -566,20 +542,20 @@ async def async_group_total_plan(
     adapter keeps writing its own while the Energy dashboard uses it.
     """
     own = daikin_statistic_id(DOMAIN, mac, "total")
-    group = (entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip()
-    if not group or entry.options.get(CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False):
+    group = energy_group(entry)
+    if not group or is_group_master(entry):
         return True, mac
     carrier = next(
         (
             other
             for other in hass.config_entries.async_entries(DOMAIN)
             if other.entry_id != entry.entry_id
-            and (other.options.get(CONF_ENERGY_GROUP_ID) or "").strip() == group
-            and other.options.get(CONF_ENERGY_GROUP_TOTAL_HISTORY_MASTER, False)
+            and energy_group(other) == group
+            and is_group_master(other)
         ),
         None,
     )
-    carrier_mac = _entry_mac(carrier) if carrier is not None else None
+    carrier_mac = entry_mac(carrier) if carrier is not None else None
     if carrier_mac is None or own in await _async_dashboard_stat_ids(hass):
         return True, mac
     return False, carrier_mac
@@ -598,9 +574,7 @@ async def async_swap_energy_dashboard(
     display name to keep for a device that had none (so the graphs keep the
     sensor's name). Returns a summary for the service response.
     """
-    from homeassistant.components.energy.data import (
-        async_get_manager,
-    )
+    from homeassistant.components.energy.data import async_get_manager
 
     manager = await async_get_manager(hass)
     prefs = manager.data
@@ -636,10 +610,58 @@ async def async_swap_energy_dashboard(
     }
 
 
+def sensor_key_entity_id(hass: HomeAssistant, mac: str, key: str) -> str | None:
+    """Entity id of this adapter's sensor ``key`` (None if not registered)."""
+    return er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{mac}-{key}")
+
+
 def sensor_entity_id(hass: HomeAssistant, mac: str, kind: str) -> str | None:
     """Entity id of the sensor matching a series kind (None if not registered)."""
-    key = SERIES_SOURCES[kind][0]
-    return er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{mac}-{key}")
+    return sensor_key_entity_id(hass, mac, SERIES_SOURCES[kind])
+
+
+def sensor_enabled(hass: HomeAssistant, mac: str, key: str) -> bool:
+    """True if this adapter's sensor ``key`` is registered and enabled."""
+    entity_id = sensor_key_entity_id(hass, mac, key)
+    registered = er.async_get(hass).async_get(entity_id) if entity_id else None
+    return registered is not None and registered.disabled_by is None
+
+
+async def async_statistic_labels(hass: HomeAssistant) -> dict[str, str]:
+    """Statistic name texts in Home Assistant's language (``common`` strings).
+
+    Empty when they cannot be loaded: the names then use the English texts.
+    """
+    from homeassistant.helpers.translation import async_get_translations
+
+    prefix = f"component.{DOMAIN}.common."
+    try:
+        strings = await async_get_translations(
+            hass, hass.config.language, "common", {DOMAIN}
+        )
+    except Exception as err:  # noqa: BLE001
+        # Broad on purpose: a name must never stop the statistics.
+        _LOGGER.debug("[energy/statistics] No translated statistic names: %s", err)
+        return {}
+    return {
+        key.removeprefix(prefix): text
+        for key, text in strings.items()
+        if key.startswith(prefix)
+    }
+
+
+def adapter_display_name(hass: HomeAssistant, entry: ConfigEntry, device: Any) -> str:
+    """The adapter's name as the user sees it.
+
+    The device page's name (renamed by the user or the unit's own name), then
+    the unit's name, then the entry title (the host when never renamed).
+    """
+    registered = dr.async_get(hass).async_get_device_by_connection(
+        (dr.CONNECTION_NETWORK_MAC, dr.format_mac(device.mac)), entry.entry_id
+    )
+    if registered is not None and (name := registered.name_by_user or registered.name):
+        return name
+    return str(device.values.get("name") or entry.title or "")
 
 
 def _day_hours(values: Any, prefix: str, kind: str) -> list[float] | None:
@@ -652,26 +674,39 @@ def _add(a: list[float] | None, b: list[float] | None) -> list[float] | None:
     return [x + y for x, y in zip(a or [0.0] * 24, b or [0.0] * 24, strict=True)]
 
 
-def _group_cool_heat(
+def loaded_entries(hass: HomeAssistant) -> list[ConfigEntry]:
+    """This integration's entries with a running adapter."""
+    return [
+        e
+        for e in hass.config_entries.async_entries(DOMAIN)
+        if getattr(getattr(e, "runtime_data", None), "device", None) is not None
+    ]
+
+
+def group_cool_heat(
     hass: HomeAssistant, entry: ConfigEntry, prefix: str
-) -> list[float] | None:
-    """Hourly cool+heat summed over the loaded entries of this entry's group."""
-    group = (entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip()
-    total: list[float] | None = None
-    for other in hass.config_entries.async_entries(DOMAIN):
-        if (other.options.get(CONF_ENERGY_GROUP_ID) or "").strip() != group:
+) -> list[int] | None:
+    """Hourly cool + heat (Daikin units) of the adapters of this entry's group.
+
+    Summed over the loaded entries of the same energy group (the ungrouped
+    ones when it has none); None when none of them reports the day.
+    """
+    group = energy_group(entry)
+    total: list[int] | None = None
+    for other in loaded_entries(hass):
+        if energy_group(other) != group:
             continue
-        runtime = getattr(other, "runtime_data", None)
-        device = getattr(runtime, "device", None)
-        if device is None:
+        values = other.runtime_data.device.values
+        cool = parse_daikin_list(values.get(f"{prefix}_cool", []))
+        heat = parse_daikin_list(values.get(f"{prefix}_heat", []))
+        if not cool and not heat:
             continue
-        values = device.values
-        total = _add(
-            total,
-            _add(
-                _day_hours(values, prefix, "cool"), _day_hours(values, prefix, "heat")
-            ),
-        )
+        total = [
+            t + c + h
+            for t, c, h in zip(
+                total or [0] * 24, normalize_24_hours(cool), normalize_24_hours(heat)
+            )
+        ]
     return total
 
 
@@ -692,22 +727,20 @@ def build_daikin_series(
     *,
     write_total: bool = True,
     total_mac: str | None = None,
+    labels: dict[str, str] | None = None,
 ) -> list[DaikinSeries]:
     """Series to write for one adapter from its current Daikin data.
 
     Empty when the adapter has no hourly data or its days do not line up with
     Home Assistant's dates yet (see :class:`DaikinDayGuard`).
     ``write_total`` and ``total_mac`` (adapter carrying the total) come from
-    :func:`async_group_total_plan`.
+    :func:`async_group_total_plan`; ``labels`` from
+    :func:`async_statistic_labels`.
     """
     values = device.values
-    cool = {
-        d: _day_hours(values, p, "cool") for d, p in ((0, "curr_day"), (1, "prev_1day"))
-    }
-    heat = {
-        d: _day_hours(values, p, "heat") for d, p in ((0, "curr_day"), (1, "prev_1day"))
-    }
-    energy = {d: _add(cool[d], heat[d]) for d in (0, 1)}
+    cool = {d: _day_hours(values, p, "cool") for d, p in DAIKIN_DAY_PREFIXES.items()}
+    heat = {d: _day_hours(values, p, "heat") for d, p in DAIKIN_DAY_PREFIXES.items()}
+    energy = {d: _add(cool[d], heat[d]) for d in DAIKIN_DAY_PREFIXES}
     if energy[0] is None:
         return []
     prev_signature = (
@@ -721,7 +754,7 @@ def build_daikin_series(
     yesterday_start = dt_util.start_of_local_day(today_start - timedelta(hours=12))
     starts = {0: today_start, 1: yesterday_start}
     mac = device.mac
-    title = entry.title or str(values.get("name", DOMAIN))
+    device_name = adapter_display_name(hass, entry, device)
     total_mac = total_mac or mac
     total_id = daikin_statistic_id(DOMAIN, total_mac, "total")
     total_sensor = sensor_entity_id(hass, total_mac, "total")
@@ -734,12 +767,12 @@ def build_daikin_series(
         for back in range(2, len(week))
         if week[-1 - back] >= 0
     }
-    group = (entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip()
+    group = energy_group(entry)
     adapters = (
         sum(
             1
             for other in hass.config_entries.async_entries(DOMAIN)
-            if (other.options.get(CONF_ENERGY_GROUP_ID) or "").strip() == group
+            if energy_group(other) == group
         )
         if group
         else 1
@@ -768,7 +801,9 @@ def build_daikin_series(
         )
         return DaikinSeries(
             statistic_id=statistic_id,
-            name=f"{title} {SERIES_SOURCES[kind][1]}",
+            name=daikin_statistic_name(
+                device_name, kind, labels, group=group if is_total else None
+            ),
             days=days,
             seed_entity_id=sensor_entity_id(hass, mac, kind),
             gap_fill=(
@@ -787,11 +822,14 @@ def build_daikin_series(
     series = [make("energy", energy), make("cool", cool), make("heat", heat)]
 
     if write_total and totals[0] is not None:
-        grouped = bool((entry.options.get(CONF_ENERGY_GROUP_ID) or "").strip())
         hours = {0: now_local.hour + 1, 1: 24}
         total_by_day: dict[int, list[float] | None] = {}
-        for d, prefix in ((0, "curr_day"), (1, "prev_1day")):
-            profile = _group_cool_heat(hass, entry, prefix) if grouped else energy[d]
+        for d, prefix in DAIKIN_DAY_PREFIXES.items():
+            profile = (
+                daikin_hours_kwh(group_cool_heat(hass, entry, prefix))
+                if group
+                else energy[d]
+            )
             if profile is None or (d == 1 and totals[1] is None):
                 total_by_day[d] = None
                 continue
@@ -800,18 +838,10 @@ def build_daikin_series(
     return [s for s in series if s is not None]
 
 
-def _loaded_entries(hass: HomeAssistant) -> list[ConfigEntry]:
-    return [
-        e
-        for e in hass.config_entries.async_entries(DOMAIN)
-        if getattr(getattr(e, "runtime_data", None), "device", None) is not None
-    ]
-
-
 async def async_sensor_statistic_mapping(hass: HomeAssistant) -> dict[str, str]:
     """``sensor entity_id -> daikin_local:<mac>_<kind>`` for series that exist."""
     pairs: dict[str, str] = {}
-    for entry in _loaded_entries(hass):
+    for entry in loaded_entries(hass):
         mac = entry.runtime_data.device.mac
         for kind in SERIES_SOURCES:
             old = sensor_entity_id(hass, mac, kind)
@@ -885,18 +915,7 @@ async def async_switch_energy_dashboard_pending(hass: HomeAssistant) -> list[str
     """Energy dashboard devices that could be switched to Daikin series."""
     if not recorder_ready(hass):
         return []
-    result = await async_switch_energy_dashboard_dry(hass)
-    return [item["from"] for item in result.get("swapped", [])]
-
-
-async def async_switch_energy_dashboard_dry(hass: HomeAssistant) -> dict[str, Any]:
-    """Dry run of the switch (no issue update)."""
-    mapping = await async_sensor_statistic_mapping(hass)
-    if not mapping:
-        return {
-            "configured": True,
-            "swapped": [],
-            "skipped": [],
-            "not_in_dashboard": [],
-        }
-    return await async_swap_energy_dashboard(hass, mapping, dry_run=True)
+    if not (mapping := await async_sensor_statistic_mapping(hass)):
+        return []
+    result = await async_swap_energy_dashboard(hass, mapping, dry_run=True)
+    return [item["from"] for item in result["swapped"]]

@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta, timezone
+from itertools import pairwise
+from pathlib import Path
+from string import Formatter
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 import voluptuous as vol
@@ -26,6 +31,7 @@ from custom_components.daikin_local.const import (
 )
 from custom_components.daikin_local.pure import (
     ATTR_DAYS_AGO,
+    DAIKIN_STATISTIC_LABELS,
     DaikinDay,
     DaikinDayGuard,
     GapReferenceDay,
@@ -37,8 +43,10 @@ from custom_components.daikin_local.pure import (
     changed_rows,
     connection_timeout_sec,
     coordinator_poll_interval_sec,
+    daikin_day_utc_hours,
     daikin_hours_kwh,
     daikin_statistic_id,
+    daikin_statistic_name,
     daily_states_match,
     domain_poll_intervals_sec,
     estimate_gap_days,
@@ -48,20 +56,35 @@ from custom_components.daikin_local.pure import (
     history_skip_hours_from_options,
     history_window_from_entry_and_overrides,
     lts_rechain_adjustment,
-    lts_row_start_to_datetime_non_str,
     main_climate_temperature_limits,
     monotonic_daily_energy,
+    normalize_24_hours,
     plan_daikin_rows,
     plan_hourly_lts_rewrite,
     recent_completed_hours_by_local_date,
     restored_step_status,
     scale_hourly_profile,
+    statistic_hour,
     step_status_extra_data,
     swap_device_consumption_stats,
     target_humidity_supported,
 )
 
 pytestmark = pytest.mark.local
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([], [0] * 24),
+        ([1, 2, 3], [1, 2, 3] + [0] * 21),
+        (list(range(24)), list(range(24))),
+        (list(range(30)), list(range(24))),
+    ],
+)
+def test_normalize_24_hours(values: list[int], expected: list[int]) -> None:
+    assert normalize_24_hours(values) == expected
+    assert len(values) in (0, 3, 24, 30)  # the input is left untouched
 
 
 def test_group_has_master_true_when_one_entry_marked() -> None:
@@ -188,12 +211,6 @@ def test_domain_poll_intervals_from_options() -> None:
     assert domain_poll_intervals_sec(opts) == (120, 45)
 
 
-def test_lts_row_start_unix_timestamp() -> None:
-    dt = lts_row_start_to_datetime_non_str(1_700_000_000.0)
-    assert dt is not None
-    assert dt.tzinfo is not None
-
-
 def test_recent_completed_hours_mapping_fixed_now() -> None:
     tz = UTC
     now = datetime(2024, 6, 15, 14, 30, tzinfo=tz)
@@ -232,14 +249,11 @@ def test_recent_completed_hours_zero_to_correct_with_extra_hour() -> None:
     assert m.get(day, set()) == {12}
 
 
-def test_service_schema_empty() -> None:
+def test_service_schema_still_accepts_days_ago() -> None:
+    """Ignored now, but older automations that pass it must keep working."""
     schema = build_service_schema(vol.Coerce(bool))
-    out = schema({})
-    assert out[ATTR_DAYS_AGO] == 0
-
-
-def test_service_schema_rejects_invalid_days_ago() -> None:
-    schema = build_service_schema(vol.Coerce(bool))
+    assert schema({}) == {}
+    assert schema({ATTR_DAYS_AGO: 1}) == {ATTR_DAYS_AGO: 1}
     with pytest.raises(vol.Invalid):
         schema({ATTR_DAYS_AGO: 2})
 
@@ -589,6 +603,134 @@ def test_changed_rows_only_returns_moved_hours() -> None:
         _utc_hour(_DAY, 2),
         _utc_hour(_DAY, 3),
     ]
+
+
+def _zone(name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        pytest.skip("no time zone database (pip install tzdata)")
+
+
+def _hours_of(day: datetime, hourly: list[float]) -> list[tuple[datetime, float]]:
+    return [
+        (start, round(kwh, 6))
+        for start, kwh in daikin_day_utc_hours(DaikinDay(day, hourly))
+    ]
+
+
+def test_statistic_hour_rounds_up_to_a_whole_utc_hour() -> None:
+    assert statistic_hour(_DAY) == datetime(2026, 12, 3, 23, tzinfo=UTC)
+    kolkata = datetime(2026, 12, 8, tzinfo=_zone("Asia/Kolkata"))  # 18:30Z
+    assert statistic_hour(kolkata) == datetime(2026, 12, 7, 19, tzinfo=UTC)
+    kathmandu = datetime(2026, 12, 8, tzinfo=_zone("Asia/Kathmandu"))  # 18:15Z
+    assert statistic_hour(kathmandu) == datetime(2026, 12, 7, 19, tzinfo=UTC)
+
+
+def test_daikin_day_in_a_half_hour_zone_books_whole_hours() -> None:
+    """The recorder refuses rows that do not start on a whole hour."""
+    day = datetime(2026, 12, 8, tzinfo=_zone("Asia/Kolkata"))
+    hours = _hours_of(day, [float(h) for h in range(24)])
+    assert len(hours) == 24
+    assert all(start.minute == 0 for start, _ in hours)
+    # Each local hour on the next whole UTC hour: 00:00 local -> 19:00Z.
+    assert hours[0] == (datetime(2026, 12, 7, 19, tzinfo=UTC), 0.0)
+    assert hours[-1] == (datetime(2026, 12, 8, 18, tzinfo=UTC), 23.0)
+    # The next day continues on the following hour.
+    next_day = _hours_of(day + timedelta(days=1), [1.0] * 24)
+    assert next_day[0][0] == hours[-1][0] + timedelta(hours=1)
+
+
+def test_daikin_day_clocks_back_splits_the_repeated_hour() -> None:
+    """Paris, 25 Oct 2026: 02:00-03:00 happens twice (00:00Z and 01:00Z)."""
+    day = datetime(2026, 10, 25, tzinfo=_zone("Europe/Paris"))
+    hourly = [0.1] * 24
+    hourly[2] = 0.5  # Daikin's 02:00 bucket holds both real hours
+    hours = _hours_of(day, hourly)
+    assert len(hours) == 25
+    by_start = dict(hours)
+    assert by_start[datetime(2026, 10, 25, 0, tzinfo=UTC)] == 0.25
+    assert by_start[datetime(2026, 10, 25, 1, tzinfo=UTC)] == 0.25
+    assert [b - a for (a, _), (b, _) in pairwise(hours)] == [timedelta(hours=1)] * 24
+    assert sum(kwh for _, kwh in hours) == pytest.approx(sum(hourly))
+
+
+def test_daikin_day_clocks_forward_joins_the_skipped_hour() -> None:
+    """Paris, 29 Mar 2026: 02:00-03:00 does not exist."""
+    day = datetime(2026, 3, 29, tzinfo=_zone("Europe/Paris"))
+    hourly = [0.1] * 24
+    hourly[2] = 0.3
+    hours = _hours_of(day, hourly)
+    assert len(hours) == 23
+    # 01:00Z holds 03:00-04:00 local, and the skipped bucket if Daikin has one.
+    assert dict(hours)[datetime(2026, 3, 29, 1, tzinfo=UTC)] == pytest.approx(0.4)
+    assert sum(kwh for _, kwh in hours) == pytest.approx(sum(hourly))
+
+
+def test_plan_daikin_rows_across_clocks_back_keeps_one_chain() -> None:
+    day = datetime(2026, 10, 25, tzinfo=_zone("Europe/Paris"))
+    rows = plan_daikin_rows(
+        [DaikinDay(day, [0.2] * 24)],
+        anchor_sum=10.0,
+        now_utc=datetime(2026, 10, 26, tzinfo=UTC),
+    )
+    assert len(rows) == 25
+    assert rows[-1].sum == pytest.approx(10.0 + 0.2 * 24)
+    assert all(b.sum >= a.sum for a, b in pairwise(rows))
+
+
+def test_daikin_statistic_name() -> None:
+    assert daikin_statistic_name("Salon", "cool") == (
+        "Salon Cooling energy (Daikin hourly)"
+    )
+    # "Daikin" is not repeated when the device name already says it.
+    assert daikin_statistic_name("Daikin Salon", "energy") == (
+        "Daikin Salon Cooling + heating energy (hourly)"
+    )
+    # No leading space without a device name.
+    assert daikin_statistic_name("", "heat") == "Heating energy (Daikin hourly)"
+    assert daikin_statistic_name(None, "total") == "Total energy (Daikin hourly)"
+    # In an energy group the total says whose total it is.
+    assert daikin_statistic_name("Salon", "total", group="PAC_1") == (
+        "Salon Total energy of group PAC_1 (Daikin hourly)"
+    )
+    assert daikin_statistic_name("Salon", "cool", group="PAC_1") == (
+        "Salon Cooling energy (Daikin hourly)"
+    )
+    french = {
+        "statistic_name": "{device} {kind} (horaire Daikin)",
+        "statistic_kind_cool": "Énergie froid",
+        "statistic_kind_group_total": "Énergie totale du groupe {group}",
+    }
+    assert daikin_statistic_name("Salon", "cool", french) == (
+        "Salon Énergie froid (horaire Daikin)"
+    )
+    assert daikin_statistic_name("Salon", "total", french, group="PAC_1") == (
+        "Salon Énergie totale du groupe PAC_1 (horaire Daikin)"
+    )
+    # A broken translation falls back to English instead of failing.
+    broken = {"statistic_name": "{device} {unknown}"}
+    assert daikin_statistic_name("Salon", "cool", broken) == (
+        "Salon Cooling energy (Daikin hourly)"
+    )
+
+
+def test_statistic_labels_match_the_english_translations() -> None:
+    root = Path(__file__).parents[1] / "custom_components" / "daikin_local"
+    for path in (root / "strings.json", root / "translations" / "en.json"):
+        common = json.loads(path.read_text(encoding="utf-8"))["common"]
+        assert common == DAIKIN_STATISTIC_LABELS, path
+    french = json.loads(
+        (root / "translations" / "fr.json").read_text(encoding="utf-8")
+    )["common"]
+    assert french.keys() == DAIKIN_STATISTIC_LABELS.keys()
+
+    # A wrong placeholder would silently fall back to English.
+    def placeholders(text: str) -> set[str]:
+        return {field for _, field, _, _ in Formatter().parse(text) if field}
+
+    for key, english in DAIKIN_STATISTIC_LABELS.items():
+        assert placeholders(french[key]) == placeholders(english), key
 
 
 def _local(hour: int, minute: int = 0, day: int = 4) -> datetime:
