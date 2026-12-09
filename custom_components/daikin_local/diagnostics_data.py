@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -15,9 +13,11 @@ from homeassistant.helpers.device_registry import (
     CONNECTION_NETWORK_MAC,
     DeviceEntry,
 )
+from homeassistant.loader import async_get_integration
 
 from .const import (
     CONF_ENERGY_GROUP_ID,
+    DOMAIN,
     KEY_IS_BRP069,
     KEY_MAC,
     KEY_SUPPORTS_ENERGY,
@@ -25,16 +25,6 @@ from .const import (
 
 # https://developers.home-assistant.io/docs/core/integration_diagnostics/
 REDACT_KEYS = frozenset({CONF_HOST, KEY_MAC, CONF_ENERGY_GROUP_ID})
-
-
-def _integration_version() -> str:
-    try:
-        manifest = Path(__file__).resolve().parent / "manifest.json"
-        with manifest.open(encoding="utf-8") as f:
-            data = json.load(f)
-        return str(data.get("version", "unknown"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        return "unknown"
 
 
 def _is_coordinator_runtime(obj: object) -> bool:
@@ -99,7 +89,8 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry (Settings → integration → Download diagnostics)."""
     data: dict[str, Any] = {
-        "integration_version": _integration_version(),
+        # From the manifest Home Assistant already loaded (no file read here).
+        "integration_version": str((await async_get_integration(hass, DOMAIN)).version),
         "config_entry": {
             "entry_id": entry.entry_id,
             "domain": entry.domain,
