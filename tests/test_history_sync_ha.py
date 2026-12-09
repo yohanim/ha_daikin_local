@@ -6,6 +6,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+import voluptuous as vol
 
 pytest.importorskip("homeassistant")
 pytest.importorskip("pytest_homeassistant")
@@ -206,3 +207,15 @@ async def test_total_history_service_runs_the_group_master_only(hass) -> None:
 
     # Group with a master: the master only. Ungrouped: when its sensor is on.
     assert runs == [True, False, True, False]
+
+
+@pytest.mark.parametrize("offset", [-3.0, -1.5, "-0.5", 0])
+def test_brp084_dry_comfort_offset_accepted(offset) -> None:
+    data = services.SET_BRP084_OPTIONS_SCHEMA({"dry_comfort_offset": offset})
+    assert data["dry_comfort_offset"] == float(offset)
+
+
+@pytest.mark.parametrize("offset", [-3.5, 0.5, -1.2])
+def test_brp084_dry_comfort_offset_refused(offset) -> None:
+    with pytest.raises(vol.Invalid):
+        services.SET_BRP084_OPTIONS_SCHEMA({"dry_comfort_offset": offset})

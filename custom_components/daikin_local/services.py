@@ -69,11 +69,23 @@ SWITCH_ENERGY_DASHBOARD_SCHEMA = vol.Schema(
 SERVICE_SET_BRP084_OPTIONS = "set_brp084_options"
 ATTR_VERTICAL_VANE = "vertical_vane"
 ATTR_DRY_COMFORT_OFFSET = "dry_comfort_offset"
+
+
+def _half_degrees(value: float) -> float:
+    """A multiple of 0.5 (pydaikin silently skips any other offset)."""
+    if value * 2 != round(value * 2):
+        raise vol.Invalid("must be a multiple of 0.5")
+    return value
+
+
 SET_BRP084_OPTIONS_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTITY_ID): vol.Coerce(str),
         vol.Optional(ATTR_VERTICAL_VANE): vol.In(["off", "down", "swing"]),
-        vol.Optional(ATTR_DRY_COMFORT_OFFSET): vol.Coerce(float),
+        # The unit's range (services.yaml); pydaikin skips any other value.
+        vol.Optional(ATTR_DRY_COMFORT_OFFSET): vol.All(
+            vol.Coerce(float), vol.Range(min=-3.0, max=0.0), _half_degrees
+        ),
     }
 )
 
