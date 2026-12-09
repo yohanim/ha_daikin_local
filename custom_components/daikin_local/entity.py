@@ -50,20 +50,14 @@ async def async_execute_daikin_command(
                 "actual": str(err.actual),
             },
         ) from err
-    except TimeoutError as err:
+    except (TimeoutError, DaikinException) as err:
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="error_communicating",
             translation_placeholders={
-                "error": poll_error_translation_error(err, is_daikin_exception=False)
-            },
-        ) from err
-    except DaikinException as err:
-        raise HomeAssistantError(
-            translation_domain=DOMAIN,
-            translation_key="error_communicating",
-            translation_placeholders={
-                "error": poll_error_translation_error(err, is_daikin_exception=True)
+                "error": poll_error_translation_error(
+                    err, is_daikin_exception=isinstance(err, DaikinException)
+                )
             },
         ) from err
 
@@ -73,10 +67,23 @@ class DaikinEntity(CoordinatorEntity[DaikinCoordinator]):
 
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator: DaikinCoordinator) -> None:
-        """Initialize the entity."""
+    def __init__(
+        self,
+        coordinator: DaikinCoordinator,
+        key: str | None = None,
+        *,
+        object_id: str | None = None,
+    ) -> None:
+        """Initialize the entity.
+
+        ``key`` gives the unique id ``<mac>-<key>`` and the entity id suffix
+        (``object_id`` when it differs, for entities named long ago).
+        """
         super().__init__(coordinator)
         self.device = coordinator.device
+        if key is not None:
+            self._attr_unique_id = f"{self.device.mac}-{key}"
+        self._object_id = object_id or key
         info = self.device.values
         ver = info.get("ver")
         self._attr_device_info = DeviceInfo(
@@ -86,6 +93,11 @@ class DaikinEntity(CoordinatorEntity[DaikinCoordinator]):
             name=info.get("name"),
             sw_version=ver.replace("_", ".") if ver else None,
         )
+
+    @property
+    def suggested_object_id(self) -> str | None:
+        """Suffix only: Home Assistant prepends the device slug."""
+        return self._object_id or super().suggested_object_id
 
     async def _async_execute_command(
         self, command: Callable[[], Awaitable[None]]

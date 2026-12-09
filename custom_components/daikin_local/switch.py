@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -69,7 +70,7 @@ async def async_setup_entry(
     entry: DaikinConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up Daikin climate based on config_entry."""
+    """Set up Daikin switches based on config_entry."""
     daikin_api = entry.runtime_data
     device = daikin_api.device
     switches: list[SwitchEntity] = []
@@ -106,21 +107,14 @@ class DaikinZoneSwitch(DaikinEntity, SwitchEntity):
 
     def __init__(self, coordinator: DaikinCoordinator, zone_id: int) -> None:
         """Initialize the zone."""
-        super().__init__(coordinator)
+        super().__init__(coordinator, f"zone{zone_id}", object_id=f"zone_{zone_id}")
         self._zone_id = zone_id
-        self._attr_unique_id = f"{self.device.mac}-zone{zone_id}"
-        # Store zone name in attributes, but name will be "Zone" translated
-        # If you want the specific zone name as the entity name, we can override it:
+        # Named after the zone as configured on the unit.
         self._attr_name = self.device.zones[self._zone_id][0]
 
     @property
-    def suggested_object_id(self) -> str | None:
-        """Suffix only: HA prepends device slug."""
-        return f"zone_{self._zone_id}"
-
-    @property
     def is_on(self) -> bool:
-        """Return the state of the sensor."""
+        """Return True if the zone is on."""
         return self.device.zones[self._zone_id][1] == "1"
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -143,16 +137,11 @@ class DaikinStreamerSwitch(DaikinEntity, SwitchEntity):
 
     def __init__(self, coordinator: DaikinCoordinator) -> None:
         """Initialize switch."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{self.device.mac}-streamer"
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        return "streamer"
+        super().__init__(coordinator, "streamer")
 
     @property
     def is_on(self) -> bool:
-        """Return the state of the sensor."""
+        """Return True if the streamer is on."""
         try:
             rep = self.device.represent(DAIKIN_ATTR_ADVANCED)
         except (KeyError, IndexError, TypeError, ValueError):
@@ -162,11 +151,11 @@ class DaikinStreamerSwitch(DaikinEntity, SwitchEntity):
         return DAIKIN_ATTR_STREAMER in rep[1]
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the zone on."""
+        """Turn the streamer on."""
         await self._async_execute_command(lambda: self.device.set_streamer("on"))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the zone off."""
+        """Turn the streamer off."""
         await self._async_execute_command(lambda: self.device.set_streamer("off"))
 
 
@@ -182,16 +171,11 @@ class DaikinDemandControlSwitch(DaikinEntity, SwitchEntity):
 
     def __init__(self, coordinator: DaikinCoordinator) -> None:
         """Initialize switch."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{self.device.mac}-demand_control"
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        return "demand_control"
+        super().__init__(coordinator, "demand_control")
 
     @property
     def is_on(self) -> bool:
-        """Return the state of the sensor."""
+        """Return True if demand control is enabled."""
         return self.device.get_demand_control().get("en_demand") == "1"
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -214,20 +198,16 @@ class DaikinAdapterLedSwitch(DaikinEntity, SwitchEntity):
     """
 
     _attr_translation_key = "adapter_led"
+    _attr_entity_category = EntityCategory.CONFIG
     _attr_entity_registry_enabled_default = False
 
     def __init__(self, coordinator: DaikinCoordinator) -> None:
         """Initialize switch."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{self.device.mac}-adapter_led"
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        return "adapter_led"
+        super().__init__(coordinator, "adapter_led")
 
     @property
     def is_on(self) -> bool:
-        """Return the state of the sensor."""
+        """Return True if the adapter LED is on."""
         return self.device.get_led() == "on"
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -248,18 +228,12 @@ class DaikinFeatureToggleSwitch(DaikinEntity, SwitchEntity):
         self, coordinator: DaikinCoordinator, description: DaikinFeatureToggleDescription
     ) -> None:
         """Initialize switch."""
-        super().__init__(coordinator)
+        super().__init__(coordinator, description.key)
         self.entity_description = description
-        self._attr_translation_key = description.translation_key
-        self._attr_unique_id = f"{self.device.mac}-{description.key}"
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        return self.entity_description.key
 
     @property
     def is_on(self) -> bool:
-        """Return the state of the sensor."""
+        """Return True if the feature is on."""
         return getattr(self.device, self.entity_description.state_attr) == "on"
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -282,24 +256,19 @@ class DaikinToggleSwitch(DaikinEntity, SwitchEntity):
 
     def __init__(self, coordinator: DaikinCoordinator) -> None:
         """Initialize switch."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{self.device.mac}-toggle"
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        return "toggle"
+        super().__init__(coordinator, "toggle")
 
     @property
     def is_on(self) -> bool:
-        """Return the state of the sensor."""
+        """Return True unless the unit is off."""
         return "off" not in self.device.represent(DAIKIN_ATTR_MODE)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the zone on."""
+        """Turn the unit on (in its last mode)."""
         await self._async_execute_command(lambda: self.device.set({}))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the zone off."""
+        """Turn the unit off."""
         await self._async_execute_command(
             lambda: self.device.set({DAIKIN_ATTR_MODE: "off"})
         )

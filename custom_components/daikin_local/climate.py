@@ -234,7 +234,8 @@ class DaikinClimate(DaikinEntity, ClimateEntity, RestoreEntity):
 
     def __init__(self, coordinator: DaikinCoordinator) -> None:
         """Initialize the climate device."""
-        super().__init__(coordinator)
+        super().__init__(coordinator, object_id="hvac")
+        # The adapter's first entity: its unique id is the bare MAC.
         self._attr_unique_id = self.device.mac
         self._attr_fan_modes = [m.lower() for m in self.device.fan_rate]
         self._attr_swing_modes = [m.lower() for m in self.device.swing_modes]
@@ -475,11 +476,6 @@ class DaikinClimate(DaikinEntity, ClimateEntity, RestoreEntity):
             ret += [PRESET_ECO, PRESET_BOOST]
         return ret
 
-    @property
-    def suggested_object_id(self) -> str | None:
-        """Suffix only: HA prepends device slug (see DaikinSensor.suggested_object_id)."""
-        return "hvac"
-
     async def async_turn_on(self) -> None:
         """Turn device on."""
         await self._async_execute_command(lambda: self.device.set({"pow": "1"}))
@@ -500,15 +496,12 @@ class DaikinZoneClimate(DaikinEntity, ClimateEntity):
 
     def __init__(self, coordinator: DaikinCoordinator, zone_id: int) -> None:
         """Initialize the zone climate entity."""
-        super().__init__(coordinator)
+        super().__init__(
+            coordinator,
+            f"zone{zone_id}-temperature",
+            object_id=f"zone_{zone_id}_temperature",
+        )
         self._zone_id = zone_id
-        self._attr_unique_id = f"{self.device.mac}-zone{zone_id}-temperature"
-        # We don't set _attr_name here, let strings.json handle it via translation_key
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        """Suffix only: HA prepends device slug."""
-        return f"zone_{self._zone_id}_temperature"
 
     @property
     def hvac_modes(self) -> list[HVACMode]:

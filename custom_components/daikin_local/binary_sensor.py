@@ -36,13 +36,7 @@ class DaikinCompressorRunningSensor(DaikinEntity, BinarySensorEntity):
 
     def __init__(self, coordinator: DaikinCoordinator) -> None:
         """Initialize the binary sensor."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{self.device.mac}-{ATTR_COMPRESSOR_RUNNING}"
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        """Suffix only: Home Assistant prepends the device slug."""
-        return ATTR_COMPRESSOR_RUNNING
+        super().__init__(coordinator, ATTR_COMPRESSOR_RUNNING)
 
     @property
     def is_on(self) -> bool | None:

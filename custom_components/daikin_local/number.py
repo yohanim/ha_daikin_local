@@ -36,12 +36,11 @@ class DaikinDemandControlMaxPowerNumber(DaikinEntity, NumberEntity):
 
     def __init__(self, coordinator: DaikinCoordinator) -> None:
         """Initialize number."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{self.device.mac}-demand_control_max_pow"
-
-    @property
-    def suggested_object_id(self) -> str | None:
-        return "demand_control_max_power"
+        super().__init__(
+            coordinator,
+            "demand_control_max_pow",
+            object_id="demand_control_max_power",
+        )
 
     @property
     def native_value(self) -> float | None:
