@@ -80,12 +80,12 @@ async def test_async_execute_command_runs_command_under_lock() -> None:
 
     async def _command() -> None:
         nonlocal ran_while_locked
-        ran_while_locked = coordinator.pydaikin_communication_lock.locked()
+        ran_while_locked = coordinator._pydaikin_communication_lock.locked()
 
     await coordinator.async_execute_command(_command)
 
     assert ran_while_locked is True
-    assert not coordinator.pydaikin_communication_lock.locked()
+    assert not coordinator._pydaikin_communication_lock.locked()
 
 
 async def test_async_execute_command_propagates_command_error_and_releases_lock() -> None:
@@ -98,7 +98,7 @@ async def test_async_execute_command_propagates_command_error_and_releases_lock(
     with pytest.raises(mod.DaikinException):
         await coordinator.async_execute_command(_failing_command)
 
-    assert not coordinator.pydaikin_communication_lock.locked()
+    assert not coordinator._pydaikin_communication_lock.locked()
 
 
 async def test_async_execute_command_timeout_releases_lock_for_next_command() -> None:
@@ -114,7 +114,7 @@ async def test_async_execute_command_timeout_releases_lock_for_next_command() ->
     with pytest.raises(TimeoutError):
         await coordinator.async_execute_command(_stuck_command)
 
-    assert not coordinator.pydaikin_communication_lock.locked()
+    assert not coordinator._pydaikin_communication_lock.locked()
 
     # The lock must be immediately available to a subsequent command/poll.
     ran = False

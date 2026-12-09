@@ -6,6 +6,7 @@ background-task delegation for error-stats persistence.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -373,6 +374,7 @@ def test_daikin_data_field_reassignment_raises() -> None:
 def _coordinator_with_store(mod):
     coordinator = object.__new__(mod.DaikinCoordinator)
     coordinator._error_stats_store = MagicMock()
+    coordinator._error_stats_lock = asyncio.Lock()
     return coordinator
 
 
@@ -418,6 +420,45 @@ async def test_second_persist_reuses_same_store_instance() -> None:
     await coordinator._async_persist_error_stats()
 
     assert coordinator._error_stats_store.async_save.call_count == 2
+
+
+def test_error_stats_store_shared_by_entries() -> None:
+    mod = load_coordinator_module()
+    hass = SimpleNamespace(data={})
+    with patch.object(mod, "Store", MagicMock()):
+        first = mod._shared_error_stats_store(hass)
+        assert mod._shared_error_stats_store(hass) is first
+
+
+async def test_concurrent_persists_keep_every_entry() -> None:
+    """Two adapters failing together: each save keeps the other's row."""
+    mod = load_coordinator_module()
+    disk: dict = {}
+
+    class SlowStore:
+        async def async_load(self):
+            await asyncio.sleep(0)
+            return dict(disk) or None
+
+        async def async_save(self, data):
+            await asyncio.sleep(0)
+            disk.clear()
+            disk.update(data)
+
+    store, lock = SlowStore(), asyncio.Lock()
+    coordinators = []
+    for entry_id in ("salon", "bureau"):
+        coordinator = object.__new__(mod.DaikinCoordinator)
+        coordinator._error_stats_store, coordinator._error_stats_lock = store, lock
+        coordinator.config_entry = SimpleNamespace(entry_id=entry_id)
+        coordinator._daily_polling_error_count = 1
+        coordinator._daily_state_poll_error_count = 1
+        coordinator._daily_energy_poll_error_count = 0
+        coordinators.append(coordinator)
+
+    await asyncio.gather(*(c._async_persist_error_stats() for c in coordinators))
+
+    assert set(disk) == {"salon", "bureau"}
 
 
 # ---------------------------------------------------------------------------

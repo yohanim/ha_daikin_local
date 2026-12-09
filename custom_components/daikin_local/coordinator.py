@@ -119,6 +119,21 @@ def _update_failed_for_poll_error(err: Exception) -> UpdateFailed:
     )
 
 
+def _shared_error_stats_store(hass: HomeAssistant) -> tuple[Store, asyncio.Lock]:
+    """The daily poll error store, shared by every entry, and its lock.
+
+    All entries keep their row in one file: each save rewrites it whole, so
+    two adapters failing at the same time must not interleave load and save.
+    """
+    key = f"{ERROR_STATS_STORAGE_KEY}_store"
+    if key not in hass.data:
+        hass.data[key] = (
+            Store(hass, ERROR_STATS_STORAGE_VERSION, ERROR_STATS_STORAGE_KEY),
+            asyncio.Lock(),
+        )
+    return hass.data[key]
+
+
 def _poll_duration_sec_since(start_mono: float, *, cap_sec: float) -> float:
     """Elapsed seconds since ``start_mono``, capped (e.g. to connection timeout)."""
     return round(min(time.monotonic() - start_mono, cap_sec), 3)
@@ -205,11 +220,9 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         self._history_sync_lock = asyncio.Lock()
         # Serialize all pydaikin HTTP traffic (polls and device.set* from entities).
         self._pydaikin_communication_lock = asyncio.Lock()
-        # Cached Store instance for daily poll error stats persistence.
-        self._error_stats_store = Store(
-            hass,
-            ERROR_STATS_STORAGE_VERSION,
-            ERROR_STATS_STORAGE_KEY,
+        # Daily poll error counters persistence (one file for every entry).
+        self._error_stats_store, self._error_stats_lock = _shared_error_stats_store(
+            hass
         )
         # Last update_status duration per BRP069 domain (seconds); None until first attempt.
         self._last_state_domain_response_sec: float | None = None
@@ -268,17 +281,17 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
         )
 
     async def _async_persist_error_stats(self) -> None:
-        raw = await self._error_stats_store.async_load()
-        if raw is None:
-            raw = {}
-        today = dt_util.as_local(dt_util.utcnow()).date().isoformat()
-        raw[self.config_entry.entry_id] = {
-            "date": today,
-            "polling_errors": self._daily_polling_error_count,
-            "state_poll_errors": self._daily_state_poll_error_count,
-            "energy_poll_errors": self._daily_energy_poll_error_count,
-        }
-        await self._error_stats_store.async_save(raw)
+        """Save this entry's row, keeping the other entries' rows."""
+        async with self._error_stats_lock:
+            raw = await self._error_stats_store.async_load() or {}
+            today = dt_util.as_local(dt_util.utcnow()).date().isoformat()
+            raw[self.config_entry.entry_id] = {
+                "date": today,
+                "polling_errors": self._daily_polling_error_count,
+                "state_poll_errors": self._daily_state_poll_error_count,
+                "energy_poll_errors": self._daily_energy_poll_error_count,
+            }
+            await self._error_stats_store.async_save(raw)
 
     @property
     def daily_polling_error_count(self) -> int:
@@ -294,11 +307,6 @@ class DaikinCoordinator(DataUpdateCoordinator[DaikinData]):
     def daily_energy_polling_error_count(self) -> int:
         """Errors while polling the energy domain (per local day)."""
         return self._daily_energy_poll_error_count
-
-    @property
-    def pydaikin_communication_lock(self) -> asyncio.Lock:
-        """Mutual exclusion for pydaikin I/O (polling and commands)."""
-        return self._pydaikin_communication_lock
 
     @property
     def connection_timeout_sec(self) -> int:
