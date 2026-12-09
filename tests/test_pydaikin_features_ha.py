@@ -1,11 +1,9 @@
-"""pydaikin 2.22+ behaviour against real Home Assistant and pydaikin classes.
+"""pydaikin behaviour against real Home Assistant and pydaikin classes.
 
-Covers the setpoint step (adaptive and restored across restarts on pydaikin
-2.23+, fixed per adapter before), the write errors pydaikin raises since
-2.22.1, and the BRP084 compressor-running sensor. Runs on the manifest floor
-(pydaikin 2.22.1) and on the latest pydaikin; tests of features that need a
-newer pydaikin are skipped on older ones. Devices are built with a mock
-session, so nothing touches the network.
+Covers the setpoint step (adaptive on the BRP069 family and restored across
+restarts), the write errors pydaikin raises, and the BRP084
+compressor-running sensor. Devices are built with a mock session, so nothing
+touches the network.
 """
 
 from __future__ import annotations
@@ -23,29 +21,24 @@ from homeassistant.helpers.restore_state import RestoredExtraData
 from pydaikin.daikin_airbase import DaikinAirBase
 from pydaikin.daikin_brp069 import DaikinBRP069
 from pydaikin.daikin_brp084 import DaikinBRP084
-from pydaikin.exceptions import DaikinCommandRejected, DaikinException
+from pydaikin.exceptions import (
+    DaikinCommandRejected,
+    DaikinException,
+    DaikinVerificationError,
+)
 
 from custom_components.daikin_local import binary_sensor
 from custom_components.daikin_local.climate import (
     DaikinClimate,
     DaikinZoneClimate,
+    learns_target_temperature_step,
     target_temperature_step,
-)
-from custom_components.daikin_local.compat import (
-    DaikinVerificationError,
-    default_target_temperature_step,
-    has_adaptive_step,
 )
 from custom_components.daikin_local.entity import async_execute_daikin_command
 
 pytestmark = pytest.mark.requires_ha
 
 FIRMWARE = "3_3_9"
-
-ADAPTIVE_STEP = has_adaptive_step(DaikinBRP069("192.0.2.10", session=MagicMock()))
-requires_adaptive_step = pytest.mark.skipif(
-    not ADAPTIVE_STEP, reason="adaptive setpoint step needs pydaikin >= 2.23"
-)
 
 
 def _device(cls, **values):
@@ -63,7 +56,7 @@ def _coordinator(device) -> MagicMock:
     return coordinator
 
 
-# --- setpoint step (any supported pydaikin) ---
+# --- setpoint step ---
 
 
 def test_step_brp069_starts_at_half_degree() -> None:
@@ -81,14 +74,13 @@ def test_step_brp084_keeps_half_degree() -> None:
 
 @pytest.mark.parametrize(
     ("cls", "expected"),
-    [(DaikinBRP069, 0.5), (DaikinAirBase, 1.0), (DaikinBRP084, 1.0)],
+    [(DaikinBRP069, True), (DaikinAirBase, True), (DaikinBRP084, False)],
 )
-def test_default_step_table_matches_pydaikin(cls, expected: float) -> None:
-    """The pre-2.23 fallback uses the defaults pydaikin 2.23+ reports."""
+def test_which_adapters_learn_the_step(cls, expected: bool) -> None:
+    """Only the BRP069 family has pydaikin's learned step status."""
     device = _device(cls)
-    assert default_target_temperature_step(device) == expected
-    if ADAPTIVE_STEP:
-        assert device.target_temperature_step == expected
+    assert learns_target_temperature_step(device) is expected
+    assert hasattr(device, "target_temperature_step_status") is expected
 
 
 def test_zone_step_is_whole_degree() -> None:
@@ -97,17 +89,15 @@ def test_zone_step_is_whole_degree() -> None:
     assert entity.target_temperature_step == 1.0
 
 
-# --- adaptive step and its restore (pydaikin >= 2.23) ---
+# --- adaptive step and its restore ---
 
 
-@requires_adaptive_step
 def test_step_brp069_follows_inferred_whole_degree() -> None:
     device = _device(DaikinBRP069)
     device.target_temperature_step_status = "inferred"
     assert target_temperature_step(device) == 1.0
 
 
-@requires_adaptive_step
 def test_climate_entity_exposes_dynamic_step() -> None:
     device = _device(DaikinBRP069)
     entity = DaikinClimate(_coordinator(device))
@@ -116,7 +106,6 @@ def test_climate_entity_exposes_dynamic_step() -> None:
     assert entity.target_temperature_step == 1.0
 
 
-@requires_adaptive_step
 def test_extra_restore_data_keys_status_by_firmware() -> None:
     device = _device(DaikinBRP069)
     device.target_temperature_step_status = "confirmed"
@@ -128,7 +117,6 @@ def test_extra_restore_data_keys_status_by_firmware() -> None:
     }
 
 
-@requires_adaptive_step
 @pytest.mark.parametrize(
     ("saved_firmware", "expected"),
     [(FIRMWARE, "inferred"), ("3_3_8", "unknown")],
@@ -151,12 +139,12 @@ async def test_added_to_hass_restores_learned_step(
 
 
 def test_no_restore_data_without_adaptive_step() -> None:
-    """BRP084 never learns a step (and BRP069 does not before pydaikin 2.23)."""
+    """BRP084 never learns a step."""
     entity = DaikinClimate(_coordinator(_device(DaikinBRP084)))
     assert entity.extra_restore_state_data is None
 
 
-# --- write errors (pydaikin >= 2.22.1) ---
+# --- write errors ---
 
 
 class _Coordinator:

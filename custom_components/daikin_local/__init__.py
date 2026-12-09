@@ -18,10 +18,9 @@ from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC
 from homeassistant.helpers.typing import ConfigType
 from pydaikin.daikin_base import Appliance
 from pydaikin.daikin_brp069 import DaikinBRP069
-from pydaikin.exceptions import DaikinException
+from pydaikin.exceptions import DaikinException, DaikinUnsupportedError
 from pydaikin.factory import DaikinFactory
 
-from .compat import DaikinUnsupportedError
 from .const import (
     CONF_CONNECTION_TIMEOUT,
     CONF_HISTORY_SKIP_EXTRA_HOURS,
@@ -202,7 +201,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DaikinConfigEntry) -> No
         _LOGGER.debug("ClientConnectionError to %s", host)
         raise ConfigEntryNotReady from err
     except DaikinUnsupportedError as err:
-        # Retrying cannot help: the adapter has no local API (pydaikin>=2.24.0).
+        # Retrying cannot help: the adapter has no local API.
         raise ConfigEntryError(
             translation_domain=DOMAIN,
             translation_key="not_supported",
@@ -335,12 +334,13 @@ async def async_migrate_unique_id(
     if new_unique_id == old_unique_id:
         return
 
-    duplicate = dev_reg.async_get_device(
-        connections={(CONNECTION_NETWORK_MAC, new_mac)}, identifiers=None
+    # A device of this entry already registered under the new MAC would collide
+    # with the migrated one: remove it first. (Connections are only unique
+    # within a config entry, so the lookup is scoped to this one.)
+    duplicate = dev_reg.async_get_device_by_connection(
+        (CONNECTION_NETWORK_MAC, new_mac), config_entry.entry_id
     )
-
-    # Remove duplicated device
-    if duplicate is not None and duplicate.config_entry_id == config_entry.entry_id:
+    if duplicate is not None:
         _LOGGER.debug(
             "Removing duplicated device %s",
             duplicate.name,
@@ -356,9 +356,8 @@ async def async_migrate_unique_id(
             if entity.config_entry_id == config_entry.entry_id:
                 ent_reg.async_remove(entity.entity_id)
 
-        dev_reg.async_update_device(
-            duplicate.id, remove_config_entry_id=config_entry.entry_id
-        )
+        # The device belongs to this entry only: remove it.
+        dev_reg.async_remove_device(duplicate.id)
 
     # Migrate devices
     for device_entry in dr.async_entries_for_config_entry(
@@ -366,16 +365,17 @@ async def async_migrate_unique_id(
     ):
         for connection in device_entry.connections:
             if connection[1] == old_unique_id:
-                new_connections = {(CONNECTION_NETWORK_MAC, new_mac)}
+                new_connection = (CONNECTION_NETWORK_MAC, new_mac)
 
                 _LOGGER.debug(
                     "Migrating device %s connections to %s",
                     device_entry.name,
-                    new_connections,
+                    new_connection,
                 )
+                # Keep the existing connections, add the MAC.
                 dev_reg.async_update_device(
                     device_entry.id,
-                    merge_connections=new_connections,
+                    new_connections=device_entry.connections | {new_connection},
                 )
 
         if device_entry.name is None:

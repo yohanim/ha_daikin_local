@@ -176,7 +176,7 @@ def test_update_failed_for_poll_error_non_daikin_exception() -> None:
     err = mod._update_failed_for_poll_error(TimeoutError())
     assert err.translation_key == "error_communicating"
     assert err.translation_placeholders["error"].startswith("TimeoutError:")
-    # Unreachable (logged at info on HA 2026.12+; plain UpdateFailed before).
+    # Unreachable: logged at info by Home Assistant.
     assert isinstance(err, mod.UpdateFailedUnreachable)
     assert isinstance(err, mod.UpdateFailed)
 

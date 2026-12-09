@@ -14,7 +14,11 @@ from homeassistant.const import CONF_HOST, UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import (
+    DataUpdateCoordinator,
+    UpdateFailed,
+    UpdateFailedUnreachable,
+)
 from homeassistant.util import dt as dt_util
 from pydaikin.daikin_base import Appliance
 from pydaikin.daikin_brp069 import DaikinBRP069
@@ -70,12 +74,6 @@ from .pure import (
     recent_completed_hours_by_local_date as _recent_completed_hours_by_local_date_pure,
 )
 from .utils import calculate_energy_sum, parse_daikin_list
-
-try:
-    # HA 2026.12+: same handling as UpdateFailed, first failure logged at info.
-    from homeassistant.helpers.update_coordinator import UpdateFailedUnreachable
-except ImportError:  # HA 2026.11
-    UpdateFailedUnreachable = UpdateFailed
 
 # Auto history sync keeps retrying (on energy refreshes) until this minute of
 # the hour when the most recent hour to correct is not compiled yet.
@@ -146,7 +144,7 @@ def _update_failed_for_poll_error(err: Exception) -> UpdateFailed:
     """Translated UpdateFailed for persistent coordinator poll failures.
 
     Network-level failures (timeouts, connection errors) mean the unit is
-    unreachable: ``UpdateFailedUnreachable`` (HA 2026.12+) logs those at info
+    unreachable: ``UpdateFailedUnreachable`` logs those at info
     level. A pydaikin error means the unit answered something unexpected, which
     stays a plain ``UpdateFailed``.
     """

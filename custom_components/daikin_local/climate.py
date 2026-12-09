@@ -26,9 +26,9 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from pydaikin.daikin_base import Appliance
+from pydaikin.daikin_brp069 import DaikinBRP069
 from pydaikin.daikin_brp084 import DaikinBRP084
 
-from .compat import default_target_temperature_step, has_adaptive_step
 from .const import (
     ATTR_INSIDE_TEMPERATURE,
     ATTR_OUTSIDE_TEMPERATURE,
@@ -214,10 +214,12 @@ def target_temperature_step(device: Appliance) -> float:
     """
     if isinstance(device, DaikinBRP084):
         return BRP084_TARGET_TEMPERATURE_STEP
-    step = getattr(device, "target_temperature_step", None)
-    if step is None:  # pydaikin < 2.23
-        return default_target_temperature_step(device)
-    return float(step)
+    return float(device.target_temperature_step)
+
+
+def learns_target_temperature_step(device: Appliance) -> bool:
+    """True if pydaikin learns the setpoint step at runtime (BRP069 family)."""
+    return isinstance(device, DaikinBRP069)
 
 
 class DaikinClimate(DaikinEntity, ClimateEntity, RestoreEntity):
@@ -300,7 +302,7 @@ class DaikinClimate(DaikinEntity, ClimateEntity, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """Hand pydaikin back the setpoint step it learned before the restart."""
         await super().async_added_to_hass()
-        if not has_adaptive_step(self.device):
+        if not learns_target_temperature_step(self.device):
             return
         last = await self.async_get_last_extra_data()
         status = restored_step_status(
@@ -312,7 +314,7 @@ class DaikinClimate(DaikinEntity, ClimateEntity, RestoreEntity):
     @property
     def extra_restore_state_data(self) -> RestoredExtraData | None:
         """Persist pydaikin's learned setpoint step, keyed by firmware."""
-        if not has_adaptive_step(self.device):
+        if not learns_target_temperature_step(self.device):
             return None
         return RestoredExtraData(
             step_status_extra_data(

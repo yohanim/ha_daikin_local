@@ -31,7 +31,7 @@ def install_pydaikin_stubs() -> tuple[type[Exception], type, type]:
         """Stub matching pydaikin API surface used by the coordinator."""
 
     class DaikinUnsupportedError(DaikinException):
-        """Stub: adapter without a local API (pydaikin>=2.24.0)."""
+        """Stub: adapter without a local API."""
 
     class DaikinCommandRejected(DaikinException):
         """Stub: write answered with a non-OK ``ret`` (pydaikin>=2.22.1)."""
@@ -41,7 +41,7 @@ def install_pydaikin_stubs() -> tuple[type[Exception], type, type]:
             self.ret = ret
 
     class DaikinVerificationError(DaikinException):
-        """Stub: accepted setpoint reads back differently (pydaikin>=2.23.0)."""
+        """Stub: accepted setpoint reads back differently."""
 
         def __init__(self, requested: str, actual: str) -> None:
             super().__init__(f"Daikin accepted stemp={requested} but reports {actual}")
@@ -124,6 +124,7 @@ def install_ha_stubs_for_coordinator() -> None:
         "homeassistant.components",
         "homeassistant.components.recorder",
         "homeassistant.helpers",
+        "homeassistant.helpers.device_registry",
         "homeassistant.helpers.entity_registry",
         "homeassistant.helpers.issue_registry",
         "homeassistant.helpers.storage",
@@ -163,8 +164,12 @@ def install_ha_stubs_for_coordinator() -> None:
             self.data = kwargs.get("data")
             self.name = kwargs.get("name", "daikin")
 
+    class UpdateFailedUnreachable(UpdateFailed):
+        """Stub: unit unreachable (first failure logged at info)."""
+
     uc = sys.modules["homeassistant.helpers.update_coordinator"]
     uc.UpdateFailed = UpdateFailed
+    uc.UpdateFailedUnreachable = UpdateFailedUnreachable
     uc.DataUpdateCoordinator = DataUpdateCoordinator
 
     class ConfigEntry(_GenericStub):
