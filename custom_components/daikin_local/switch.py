@@ -1,4 +1,4 @@
-"""Support for Daikin AirBase zones."""
+"""Daikin switches: zones, streamer, demand control, adapter LED, BRP084 modes."""
 
 from __future__ import annotations
 
@@ -142,13 +142,8 @@ class DaikinStreamerSwitch(DaikinEntity, SwitchEntity):
     @property
     def is_on(self) -> bool:
         """Return True if the streamer is on."""
-        try:
-            rep = self.device.represent(DAIKIN_ATTR_ADVANCED)
-        except (KeyError, IndexError, TypeError, ValueError):
-            return False
-        if not rep or len(rep) < 2 or rep[1] is None:
-            return False
-        return DAIKIN_ATTR_STREAMER in rep[1]
+        # The advanced modes as text ("None" when the unit reports none).
+        return DAIKIN_ATTR_STREAMER in self.device.represent(DAIKIN_ATTR_ADVANCED)[1]
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the streamer on."""

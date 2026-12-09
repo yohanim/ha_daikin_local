@@ -34,7 +34,7 @@ def install_pydaikin_stubs() -> tuple[type[Exception], type, type]:
         """Stub: adapter without a local API."""
 
     class DaikinCommandRejected(DaikinException):
-        """Stub: write answered with a non-OK ``ret`` (pydaikin>=2.22.1)."""
+        """Stub: write answered with a non-OK ``ret``."""
 
         def __init__(self, ret: str) -> None:
             super().__init__(f"Daikin rejected the request: ret={ret}")

@@ -27,7 +27,7 @@ from pydaikin.exceptions import (
     DaikinVerificationError,
 )
 
-from custom_components.daikin_local import binary_sensor
+from custom_components.daikin_local import binary_sensor, switch
 from custom_components.daikin_local.climate import (
     DaikinClimate,
     DaikinZoneClimate,
@@ -207,3 +207,12 @@ async def test_no_compressor_running_sensor_without_support(device) -> None:
     added: list = []
     await binary_sensor.async_setup_entry(MagicMock(), entry, added.extend)
     assert added == []
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [({"adv": "13"}, True), ({"adv": "2/13"}, True), ({"adv": "2"}, False), ({}, False)],
+)
+def test_streamer_switch_reads_the_advanced_modes(values, expected: bool) -> None:
+    device = _device(DaikinBRP069, **values)
+    assert switch.DaikinStreamerSwitch(_coordinator(device)).is_on is expected

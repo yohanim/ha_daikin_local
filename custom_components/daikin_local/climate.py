@@ -187,6 +187,13 @@ def _hvac_mode_from_daikin(daikin_mode: str | None) -> HVACMode:
     return mode
 
 
+def _device_hvac_mode(device: Appliance) -> HVACMode:
+    """The unit's HVAC mode (OFF while it is powered off)."""
+    if device.values.get("pow") != "1":
+        return HVACMode.OFF
+    return _hvac_mode_from_daikin(device.represent(HA_ATTR_TO_DAIKIN[ATTR_HVAC_MODE])[1])
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: DaikinConfigEntry,
@@ -377,10 +384,7 @@ class DaikinClimate(DaikinEntity, ClimateEntity, RestoreEntity):
     @property
     def hvac_mode(self) -> HVACMode:
         """Return current operation ie. heat, cool, idle."""
-        if self.device.values.get("pow") != "1":
-            return HVACMode.OFF
-        daikin_mode = self.device.represent(HA_ATTR_TO_DAIKIN[ATTR_HVAC_MODE])[1]
-        return _hvac_mode_from_daikin(daikin_mode)
+        return _device_hvac_mode(self.device)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set HVAC mode."""
@@ -411,7 +415,7 @@ class DaikinClimate(DaikinEntity, ClimateEntity, RestoreEntity):
         return None
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
-        """Set new target temperature."""
+        """Set the swing mode."""
         await self._set({ATTR_SWING_MODE: swing_mode})
 
     @property
@@ -511,10 +515,7 @@ class DaikinZoneClimate(DaikinEntity, ClimateEntity):
     @property
     def hvac_mode(self) -> HVACMode:
         """Return the current HVAC mode."""
-        if self.device.values.get("pow") != "1":
-            return HVACMode.OFF
-        daikin_mode = self.device.represent(HA_ATTR_TO_DAIKIN[ATTR_HVAC_MODE])[1]
-        return _hvac_mode_from_daikin(daikin_mode)
+        return _device_hvac_mode(self.device)
 
     @property
     def hvac_action(self) -> HVACAction | None:

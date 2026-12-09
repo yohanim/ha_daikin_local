@@ -12,7 +12,7 @@ ATTR_HUMIDITY = "humidity"
 ATTR_COMPRESSOR_FREQUENCY = "compressor_frequency"
 # BRP084 (firmware 2.8.0) outdoor unit compressor temperature; not available on BRP069.
 ATTR_COMPRESSOR_TEMPERATURE = "compressor_temperature"
-# BRP084 compressor run flag (outdoor unit e_2006/p_01, pydaikin>=2.22.0).
+# BRP084 compressor run flag (outdoor unit e_2006/p_01).
 ATTR_COMPRESSOR_RUNNING = "compressor_running"
 
 ATTR_ENERGY_TODAY = "energy_today"
